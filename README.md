@@ -213,3 +213,7 @@ More floor plan options:
 | `show_trend` | `true` | ↑ or ↓ when a reading has moved `trend_threshold` (0.3) over `trend_minutes` (30) |
 | `stale_minutes` | `120` | Fade a reading that hasn't updated for this long, and show its age |
 | `show_ac` | `true` | AC markers |
+
+### Fan speeds with Auto variants
+
+Some units (Daikin ducted, for example) offer `Low/Auto`, `Mid/Auto` and `High/Auto` as well as `Low`, `Mid`, `High` and `Auto`. Thermostrip shows these as the speed buttons plus an **Auto** switch: the speed button lights with a small "A" while the matching `/Auto` mode is on, and tapping a speed keeps Auto as it is. Units with only a plain `Auto` (most splits) keep one button per mode. Turn it off with `pair_auto: false`.
