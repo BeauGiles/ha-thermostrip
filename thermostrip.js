@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.1.3";
+const VERSION = "1.2.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1088,6 +1088,121 @@ for (const [tag, cls, name, description] of TYPES) {
   }
 }
 console.info(`%c THERMOSTRIP %c ${VERSION} `, "color:#fff;background:#2b9af9;font-weight:600", "color:#2b9af9");
+
+// ---------------------------------------------------------------- floor plan heat map
+// Rooms drawn as rectangles (in any units, e.g. traced off a floor plan), each tinted by its temperature.
+const HEAT_STOPS = [[0, [43, 154, 249]], [0.3, [31, 191, 166]], [0.55, [232, 177, 12]], [0.78, [255, 106, 31]], [1, [229, 57, 53]]];
+const heatColour = (t) => {
+  t = Math.max(0, Math.min(1, t));
+  for (let i = 1; i < HEAT_STOPS.length; i++) {
+    const [p1, c1] = HEAT_STOPS[i], [p0, c0] = HEAT_STOPS[i - 1];
+    if (t <= p1) {
+      const f = (t - p0) / (p1 - p0);
+      return `rgb(${c0.map((v, k) => Math.round(v + (c1[k] - v) * f)).join(",")})`;
+    }
+  }
+};
+
+class ThermostripFloorplan extends HTMLElement {
+  setConfig(config) {
+    if (!Array.isArray(config?.levels)) throw new Error("Add levels, each with rooms");
+    this._config = { min: 18, max: 34, ...config };
+    this._built = false;
+    this._render();
+  }
+  set hass(h) { this._hass = h; this._render(); }
+  getCardSize() { return 6; }
+  getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6 }; }
+  _read(entity) {
+    for (const id of [].concat(entity || [])) {
+      const st = this._hass.states[id];
+      const v = Number(st?.state);
+      if (st && Number.isFinite(v)) return { id, v };
+    }
+    return { id: [].concat(entity || [])[0], v: NaN };
+  }
+  _fmt(v) { return `${Number.isInteger(v) ? v : v.toFixed(1)}°`; }
+  _render() {
+    const c = this._config, h = this._hass;
+    if (!c || !h) return;
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    if (!this._built) {
+      this._built = true;
+      const levels = c.levels.map((lv, li) => {
+        const rs = lv.rooms || [];
+        const x0 = Math.min(...rs.map((r) => r.rect[0])), y0 = Math.min(...rs.map((r) => r.rect[1]));
+        const x1 = Math.max(...rs.map((r) => r.rect[0] + r.rect[2])), y1 = Math.max(...rs.map((r) => r.rect[1] + r.rect[3]));
+        const pad = 4;
+        const rooms = rs.map((r, ri) => {
+          const [x, y, w, hh] = r.rect;
+          const small = Math.min(w, hh) < 90;
+          return `<g class="room" data-l="${li}" data-r="${ri}">
+            <rect x="${x}" y="${y}" width="${w}" height="${hh}" rx="6"/>
+            <text class="nm" x="${x + w / 2}" y="${y + hh / 2 - (small ? 8 : 12)}" style="font-size:${small ? 13 : 16}px">${r.name}</text>
+            <text class="tv" x="${x + w / 2}" y="${y + hh / 2 + (small ? 12 : 18)}" style="font-size:${small ? 17 : 24}px"></text></g>`;
+        }).join("");
+        return `<div class="lvl" style="flex:${x1 - x0} 1 0"><div class="ln">${lv.name || ""}</div>
+          <svg viewBox="${x0 - pad} ${y0 - pad} ${x1 - x0 + pad * 2} ${y1 - y0 + pad * 2}">${rooms}</svg></div>`;
+      }).join("");
+      this.shadowRoot.innerHTML = `<style>
+        ha-card { padding: 14px 14px 12px; }
+        .top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 0 2px 10px; }
+        .title { font-size: 20px; font-weight: 500; }
+        .sum { color: var(--secondary-text-color); font-size: 14px; }
+        .sum b { color: var(--primary-text-color); font-weight: 600; }
+        .plans { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-start; }
+        .lvl { min-width: 0; }
+        .ln { font-size: 13px; color: var(--secondary-text-color); margin: 0 0 4px 2px; text-transform: none; }
+        svg { width: 100%; height: auto; display: block; overflow: visible; }
+        .room { cursor: pointer; }
+        .room rect { fill: rgba(var(--rgb-primary-text-color, 128,128,128), 0.06); stroke: var(--card-background-color, #fff); stroke-width: 3; transition: fill 0.6s; }
+        .room.na rect { fill: rgba(var(--rgb-primary-text-color, 128,128,128), 0.05); }
+        .room.hot rect { stroke: var(--primary-text-color); stroke-width: 3.5; }
+        text { text-anchor: middle; dominant-baseline: middle; fill: var(--primary-text-color); pointer-events: none; }
+        .nm { opacity: 0.75; }
+        .tv { font-weight: 600; }
+        .room.none .nm { opacity: 0.4; }
+        .scale { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--secondary-text-color); }
+        .bar { flex: 1; height: 6px; border-radius: 3px; opacity: 0.8;
+          background: linear-gradient(90deg, ${HEAT_STOPS.map(([p, col]) => `rgb(${col.join(",")}) ${p * 100}%`).join(",")}); }
+      </style><ha-card><div class="top"><div class="title">${c.title || ""}</div><div class="sum"></div></div>
+        <div class="plans">${levels}</div>
+        <div class="scale"><span>${c.min}°</span><div class="bar"></div><span>${c.max}°</span></div></ha-card>`;
+      this.shadowRoot.querySelectorAll(".room").forEach((g) => g.addEventListener("click", () => {
+        const r = c.levels[g.dataset.l].rooms[g.dataset.r];
+        const id = this._read(r.entity).id;
+        if (id) this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
+      }));
+    }
+    let hot = null;
+    const groups = [...this.shadowRoot.querySelectorAll(".room")];
+    for (const g of groups) {
+      const r = c.levels[g.dataset.l].rooms[g.dataset.r];
+      const { v } = this._read(r.entity);
+      g.classList.toggle("none", !r.entity);
+      g.classList.toggle("na", !!r.entity && !Number.isFinite(v));
+      g.querySelector(".tv").textContent = !r.entity ? "" : Number.isFinite(v) ? this._fmt(v) : "–";
+      const rect = g.querySelector("rect");
+      if (Number.isFinite(v)) {
+        rect.style.fill = `color-mix(in srgb, ${heatColour((v - c.min) / (c.max - c.min))} ${c.strength ?? 55}%, transparent)`;
+        if (r.hottest !== false && (!hot || v > hot.v)) hot = { v, name: r.name, g };
+      } else rect.style.fill = "";
+      g.classList.remove("hot");
+    }
+    if (hot) hot.g.classList.add("hot");
+    const parts = [];
+    if (hot) parts.push(`Hottest <b>${hot.name} ${this._fmt(hot.v)}</b>`);
+    if (c.outside) {
+      const o = this._read(c.outside);
+      if (Number.isFinite(o.v)) parts.push(`Outside <b>${this._fmt(o.v)}</b>`);
+    }
+    this.shadowRoot.querySelector(".sum").innerHTML = parts.join(" &nbsp;·&nbsp; ");
+  }
+}
+if (!customElements.get("thermostrip-floorplan")) customElements.define("thermostrip-floorplan", ThermostripFloorplan);
+window.customCards = window.customCards || [];
+if (!window.customCards.some((x) => x.type === "thermostrip-floorplan"))
+  window.customCards.push({ type: "thermostrip-floorplan", name: "Thermostrip floor plan", description: "Rooms on a floor plan, tinted by temperature, with the hottest room marked" });
 
 if (!customElements.get("thermostrip-card")) customElements.define("thermostrip-card", ThermostripCard);
 if (!customElements.get("thermostrip-card-editor")) customElements.define("thermostrip-card-editor", ThermostripCardEditor);

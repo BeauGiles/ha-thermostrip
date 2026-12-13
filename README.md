@@ -172,3 +172,32 @@ All features take `size` (`small`, `medium` or `large`), which scales text, icon
 ## Licence
 
 MIT
+
+## Floor plan heat map
+
+`custom:thermostrip-floorplan` draws each room as a rectangle, tinted from blue to red by its temperature, marks the hottest room and shows outside for comparison. Tap a room for its history. Trace `rect: [x, y, width, height]` off your floor plan in any units (pixels of the plan image work well); all levels share one scale.
+
+```yaml
+type: custom:thermostrip-floorplan
+title: House temperatures
+outside: sensor.outdoor_temperature
+min: 18          # colour scale
+max: 34
+levels:
+  - name: Downstairs
+    rooms:
+      - name: Living
+        entity: sensor.living_temperature
+        rect: [240, 460, 165, 315]
+      - name: Alfresco
+        entity: sensor.alfresco_temperature
+        hottest: false   # never counted as the hottest room
+        rect: [60, 295, 175, 315]
+      - name: Entry      # no entity: drawn grey for context
+        rect: [405, 490, 110, 285]
+  - name: Upstairs
+    rooms:
+      - name: Media
+        entity: [sensor.media_temperature, sensor.ac_inlet_temperature]  # first one that has a reading
+        rect: [695, 450, 165, 165]
+```
