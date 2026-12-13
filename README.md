@@ -5,7 +5,37 @@ Flat climate controls for Home Assistant tile cards. Instead of a round dial, yo
 ![Thermostrip in dark mode](images/dark.png)
 ![Thermostrip in light mode](images/light.png)
 
-Every piece is a tile card feature, so you add, remove and reorder them in the tile card's visual editor. Every option can be set there too.
+There are two ways to use it:
+
+- **The Thermostrip card** (`custom:thermostrip-card`): everything in one card, with one editor that has a section for each part. It also adds a coloured edge while the unit is running and can collapse to just the title and modes while it's off. Start here.
+- **Tile card features**: each part on its own, inside a normal tile card, for mixing with other features.
+
+## The card
+
+```yaml
+type: custom:thermostrip-card
+entity: climate.living_room
+collapse_when_off: true   # hide the slider, fan and zones while off
+accent: edge              # edge, tint or none
+header:
+  title: Living Room
+  show_icon: true         # uses the room's area icon unless you pick one
+  alert: true             # colour the room temperature when it's far from the target
+  alert_threshold: 5
+  alert_above_colour: [255, 106, 31]
+  alert_below_colour: [43, 154, 249]
+status:
+  show: false
+slider:
+  min: 18
+  max: 28
+fan:
+  show: true
+zones:
+  zones: [switch.zone_downstairs, switch.zone_upstairs]
+```
+
+Each part (`header`, `status`, `slider`, `modes`, `fan`, `zones`) takes `show: false` to leave it out, plus the same options as the matching tile feature below.
 
 ## Features
 
@@ -86,6 +116,9 @@ All features take `size` (`small`, `medium` or `large`), which scales text, icon
 | `show_temp` | `true` | Room temperature on the right |
 | `status` | `none` | `center` puts the status line in the middle |
 | `hide_header` | `true` | Hide the tile's own icon and name |
+| `show_icon`, `icon` | `false` | An icon before the title; empty uses the room's area icon |
+| `alert` | `false` | Colour the room temperature when it's `alert_threshold` degrees from the target |
+| `alert_above_colour`, `alert_below_colour` | orange, blue | Colours for warmer and cooler |
 
 ### thermostrip-slider
 

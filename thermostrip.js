@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.0.2";
+const VERSION = "1.1.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -63,6 +63,7 @@ const BASE_CSS = `
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 `;
 
+const rgbCss = (v, fallback) => Array.isArray(v) ? `rgb(${v.join(",")})` : (v || fallback);
 const SIZE_FIELD = { name: "size", selector: { select: { mode: "dropdown", options: [
   { value: "small", label: "Small" }, { value: "medium", label: "Medium" }, { value: "large", label: "Large" }] } } };
 
@@ -719,12 +720,23 @@ class Zones extends FeatureBase {
 // Title on the left, room temperature on the right, same size. Its own feature so other
 // rows (like the status line) can sit between it and the slider. Long-press opens HA's dialog.
 class Header extends FeatureBase {
-  static defaults = { size: "medium", show_temp: true, hide_header: true };
+  static defaults = { size: "medium", show_temp: true, hide_header: true, show_icon: false,
+    alert: false, alert_threshold: 3, alert_above_colour: [255, 106, 31], alert_below_colour: [43, 154, 249] };
   static getStubConfig() { return { type: "custom:thermostrip-header" }; }
   static schema() {
     return [
-      { name: "title", selector: { text: {} } },
+      { name: "title", hint: "Title (leave empty for the device name)", selector: { text: {} } },
+      { type: "grid", name: "", schema: [
+        { name: "show_icon", selector: { boolean: {} } },
+        { name: "icon", hint: "Icon (leave empty to use the room's icon)", selector: { icon: {} } },
+      ] },
       { name: "show_temp", selector: { boolean: {} } },
+      { name: "alert", selector: { boolean: {} } },
+      { type: "grid", name: "", schema: [
+        { name: "alert_threshold", selector: { number: { min: 0.5, max: 20, step: 0.5, mode: "box", unit_of_measurement: "°" } } },
+        { name: "alert_above_colour", selector: { color_rgb: {} } },
+        { name: "alert_below_colour", selector: { color_rgb: {} } },
+      ] },
       { name: "status", selector: { select: { mode: "dropdown", options: [
         { value: "none", label: "None" }, { value: "center", label: "In the middle of the title row" }] } } },
       SIZE_FIELD,
@@ -742,14 +754,17 @@ class Header extends FeatureBase {
           font-size: var(--t); font-weight: 500; color: var(--primary-text-color); line-height: 1.2;
           cursor: pointer; user-select: none; -webkit-user-select: none; }
         .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-        .temp { flex: none; }
+        .temp { flex: none; transition: color 0.4s; }
+        .ico { display: none; flex: none; --mdc-icon-size: calc(var(--t) * 1.05); color: var(--secondary-text-color); transition: color 0.4s; }
+        .ico.on { display: flex; }
+        .lead { display: flex; align-items: center; gap: 10px; min-width: 0; }
         .row.mid { display: grid; grid-template-columns: 1fr auto 1fr; }
-        .row.mid .name { grid-column: 1; }
+        .row.mid .lead { grid-column: 1; }
         .row.mid .st { grid-column: 2; }
         .row.mid .temp { grid-column: 3; justify-self: end; }
         .st { display: none; min-width: 0; }
         .row.mid .st { display: block; }
-      </style><div class="row"><span class="name"></span><thermostrip-status class="st"></thermostrip-status><span class="temp"></span></div>`;
+      </style><div class="row"><span class="lead"><ha-icon class="ico"></ha-icon><span class="name"></span></span><thermostrip-status class="st"></thermostrip-status><span class="temp"></span></div>`;
       const row = this.shadowRoot.querySelector(".row");
       let timer;
       const cancel = () => clearTimeout(timer);
@@ -783,6 +798,27 @@ class Header extends FeatureBase {
     const cur = Number(s.attributes.current_temperature);
     const t = this.shadowRoot.querySelector(".temp");
     t.textContent = c.show_temp !== false && Number.isFinite(cur) ? `${Number.isInteger(cur) ? cur : cur.toFixed(1)}°` : "";
+    // Temperature alert: the room temperature takes a colour once it is this far from the target.
+    const target = Number(s.attributes.temperature);
+    const off = s.state === "off" || s.state === "unavailable";
+    let alert = "";
+    if (c.alert && !off && Number.isFinite(cur) && Number.isFinite(target)) {
+      const th = Number(c.alert_threshold) || 3;
+      if (cur >= target + th) alert = rgbCss(c.alert_above_colour, "#ff6a1f");
+      else if (cur <= target - th) alert = rgbCss(c.alert_below_colour, "#2b9af9");
+    }
+    t.style.color = alert;
+    // Icon: chosen, or the room's own icon from its area, or a thermostat.
+    const ico = this.shadowRoot.querySelector(".ico");
+    ico.classList.toggle("on", !!c.show_icon);
+    if (c.show_icon) {
+      const h = this._hass, ent = h?.entities?.[s.entity_id];
+      const area = ent?.area_id || h?.devices?.[ent?.device_id]?.area_id;
+      ico.setAttribute("icon", c.icon || h?.areas?.[area]?.icon || "mdi:thermostat");
+      const action = s.attributes.hvac_action;
+      const running = !off && action && !["idle", "off"].includes(action);
+      ico.style.color = running ? MODE_COLOR[(ACTION[action] || [])[1] || s.state] || "" : "";
+    }
   }
 }
 
@@ -851,7 +887,7 @@ Header.prototype._tileHeader = Slider.prototype._tileHeader;
 const LABELS = {
   min: "Scale start", max: "Scale end", 
   show_scale: "Show scale and ticks", size: "Text size", show_readout: "Show big target and room temperature", readout: "Readout above the bar", show_buttons: "Show − and + buttons", hide_header: "Hide the tile's icon and name", title: "Title beside the readout", bar_strength: "Bar colour strength", show_action: "Show what the unit is doing (Cooling, Idle…)", show_current: "Mark room temperature on the bar", show_progress: "Shade the gap between room and target", flow: "Flow towards the target while running", animate: "Animate", hvac_modes: "Modes (tick and drag to order)",
-  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
+  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
 };
 const FEATURES = {
   "custom:thermostrip-slider": Slider,
@@ -891,6 +927,143 @@ class Editor extends HTMLElement {
   }
 }
 
+// ---------------------------------------------------------------- full card
+// One card with every part, set up in one editor. Each part is the matching tile feature,
+// so the look is the same; the card adds collapse-when-off and the mode colour edge.
+const PARTS = [
+  ["header", "thermostrip-header", () => Header, "Title row"],
+  ["status", "thermostrip-status", () => Status, "Status line"],
+  ["slider", "thermostrip-slider", () => Slider, "Slider"],
+  ["modes", "thermostrip-modes", () => Modes, "Modes"],
+  ["fan", "thermostrip-fan", () => FanSpeeds, "Fan speeds"],
+  ["zones", "thermostrip-zones", () => Zones, "Zones"],
+];
+// What the card starts each part with, before your own settings.
+const CARD_PARTS = {
+  header: { show: true, size: "large", hide_header: false, show_icon: true },
+  status: { show: false },
+  slider: { show: true, size: "large", readout: "off", show_scale: false, show_current: false, show_progress: false, hide_header: false },
+  modes: { show: true },
+  fan: { show: true },
+  zones: { show: true },
+};
+const COLLAPSIBLE = ["status", "slider", "fan", "zones"];
+
+class ThermostripCard extends HTMLElement {
+  static getConfigElement() { return document.createElement("thermostrip-card-editor"); }
+  static getStubConfig(hass) {
+    return { entity: Object.keys(hass?.states || {}).find((e) => e.startsWith("climate.")) || "" };
+  }
+  setConfig(config) {
+    if (!config?.entity) throw new Error("Choose a climate entity");
+    this._config = config;
+    this._built = "";
+    this._render();
+  }
+  set hass(h) { this._hass = h; this._render(); }
+  getCardSize() { return 4; }
+  getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6 }; }
+  _part(name) { return { ...CARD_PARTS[name], ...(this._config[name] || {}) }; }
+  _render() {
+    const c = this._config, h = this._hass;
+    if (!c || !h) return;
+    const s = h.states[c.entity];
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    const key = JSON.stringify(c);
+    if (this._built !== key) {
+      this._built = key;
+      this.shadowRoot.innerHTML = `<style>
+        ha-card { position: relative; overflow: hidden; padding: 14px 12px 12px; transition: background 0.4s; }
+        .body { display: flex; flex-direction: column; gap: 10px; }
+        .edge { position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: transparent; transition: background 0.4s; }
+        .part[hidden] { display: none; }
+        .warn { padding: 8px; color: var(--error-color); }
+      </style><ha-card><div class="edge"></div><div class="body"></div></ha-card>`;
+      const body = this.shadowRoot.querySelector(".body");
+      this._els = [];
+      for (const [name, tag] of PARTS) {
+        const pc = this._part(name);
+        if (pc.show === false) continue;
+        if (name === "zones" && !(pc.zones || []).length) continue;
+        const wrap = document.createElement("div");
+        wrap.className = "part";
+        wrap.dataset.part = name;
+        const el = document.createElement(tag);
+        const { show, ...rest } = pc;
+        el.setConfig({ type: `custom:${tag}`, ...rest });
+        el.context = { entity_id: c.entity };
+        wrap.appendChild(el);
+        body.appendChild(wrap);
+        this._els.push(el);
+      }
+    }
+    if (!s) {
+      this.shadowRoot.querySelector(".body").innerHTML = `<div class="warn">${c.entity} not found</div>`;
+      return;
+    }
+    for (const el of this._els) el.hass = h;
+    const off = s.state === "off" || s.state === "unavailable";
+    for (const w of this.shadowRoot.querySelectorAll(".part"))
+      w.hidden = !!(c.collapse_when_off && off && COLLAPSIBLE.includes(w.dataset.part));
+    // Mode colour: an edge or a faint tint while running, fainter while idle, none when off.
+    const action = s.attributes.hvac_action;
+    const running = !off && action && !["idle", "off"].includes(action);
+    const colour = off ? "" : MODE_COLOR[(ACTION[action] || [])[1] || s.state] || "";
+    const accent = c.accent || "edge";
+    const strength = running ? 100 : 40;
+    const card = this.shadowRoot.querySelector("ha-card");
+    this.shadowRoot.querySelector(".edge").style.background =
+      accent === "edge" && colour ? `color-mix(in srgb, ${colour} ${strength}%, transparent)` : "transparent";
+    card.style.background = accent === "tint" && colour
+      ? `color-mix(in srgb, ${colour} ${running ? 9 : 4}%, var(--ha-card-background, var(--card-background-color)))` : "";
+  }
+}
+
+class ThermostripCardEditor extends HTMLElement {
+  setConfig(config) { this._config = config; this._render(); }
+  set hass(h) { this._hass = h; this._render(); }
+  _render() {
+    if (!this._config || !this._hass) return;
+    if (!this._form) {
+      this._form = document.createElement("ha-form");
+      this._form.computeLabel = (sch) => sch.hint || LABELS[sch.name] || sch.name;
+      this._form.addEventListener("value-changed", (e) => {
+        const config = { ...e.detail.value, type: "custom:thermostrip-card" };
+        for (const [name] of PARTS) {
+          const pc = config[name];
+          if (!pc) continue;
+          for (const k of ["labels", "icons"]) {
+            if (!pc[k]) continue;
+            const l = Object.fromEntries(Object.entries(pc[k]).filter(([, v]) => v && String(v).trim()));
+            if (Object.keys(l).length) pc[k] = l; else delete pc[k];
+          }
+          delete pc.hide_header;
+        }
+        this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
+      });
+      this.appendChild(this._form);
+    }
+    const c = this._config;
+    const entity = this._hass.states[c.entity];
+    // The tile-only options make no sense inside the card.
+    const strip = (list) => list.filter((f) => f.name !== "hide_header");
+    this._form.hass = this._hass;
+    this._form.schema = [
+      { name: "entity", selector: { entity: { domain: "climate" } } },
+      { name: "collapse_when_off", selector: { boolean: {} } },
+      { name: "accent", selector: { select: { mode: "dropdown", options: [
+        { value: "edge", label: "Coloured edge" }, { value: "tint", label: "Faint tint" }, { value: "none", label: "None" }] } } },
+      ...PARTS.map(([name, , cls, title]) => ({
+        type: "expandable", name, title,
+        schema: [{ name: "show", selector: { boolean: {} } }, ...strip(cls().schema(entity, { ...CARD_PARTS[name], ...(c[name] || {}) }))],
+      })),
+    ];
+    const data = { accent: "edge", collapse_when_off: false, ...c };
+    for (const [name, , cls] of PARTS) data[name] = { ...cls().defaults, ...CARD_PARTS[name], ...(c[name] || {}) };
+    this._form.data = data;
+  }
+}
+
 // ---------------------------------------------------------------- registration
 if (!customElements.get("thermostrip-editor")) customElements.define("thermostrip-editor", Editor);
 window.customCardFeatures = window.customCardFeatures || [];
@@ -912,3 +1085,9 @@ for (const [tag, cls, name, description] of TYPES) {
   }
 }
 console.info(`%c THERMOSTRIP %c ${VERSION} `, "color:#fff;background:#2b9af9;font-weight:600", "color:#2b9af9");
+
+if (!customElements.get("thermostrip-card")) customElements.define("thermostrip-card", ThermostripCard);
+if (!customElements.get("thermostrip-card-editor")) customElements.define("thermostrip-card-editor", ThermostripCardEditor);
+window.customCards = window.customCards || [];
+if (!window.customCards.some((x) => x.type === "thermostrip-card"))
+  window.customCards.push({ type: "thermostrip-card", name: "Thermostrip", description: "Flat climate controls: title, slider, modes, fan and zones in one card", preview: true });
