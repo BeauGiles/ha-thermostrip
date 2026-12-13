@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.4.0";
+const VERSION = "1.4.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -705,9 +705,14 @@ class FanSpeeds extends ButtonRowFeature {
       if (m === "__auto") {
         if (!st.auto) m = (st.speed && pairs[st.speed]) || plain;
         else if (st.speed) m = st.speed;
-        else return;  // plain Auto: pick a speed to leave it
+        else {
+          // Full Auto: switching Auto off lands on the middle speed.
+          const speeds = this._options(this._entity).filter((o) => o !== "__auto");
+          m = speeds[Math.floor((speeds.length - 1) / 2)];
+        }
         if (!m) return;
-      } else if (st.auto && pairs[m]) m = pairs[m];
+      } else if (st.auto && m === st.speed && plain) m = plain;  // tap the lit speed again: full Auto
+      else if (st.auto && pairs[m]) m = pairs[m];
     }
     this._hass.callService("climate", "set_fan_mode", { entity_id: this._entity.entity_id, fan_mode: m });
   }

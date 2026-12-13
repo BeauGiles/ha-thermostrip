@@ -216,4 +216,4 @@ More floor plan options:
 
 ### Fan speeds with Auto variants
 
-Some units (Daikin ducted, for example) offer `Low/Auto`, `Mid/Auto` and `High/Auto` as well as `Low`, `Mid`, `High` and `Auto`. Thermostrip shows these as the speed buttons plus an **Auto** switch: the speed button lights with a small "A" while the matching `/Auto` mode is on, and tapping a speed keeps Auto as it is. Units with only a plain `Auto` (most splits) keep one button per mode. Turn it off with `pair_auto: false`.
+Some units (Daikin ducted, for example) offer `Low/Auto`, `Mid/Auto` and `High/Auto` as well as `Low`, `Mid`, `High` and `Auto`. Thermostrip shows these as the speed buttons plus an **Auto** switch: the speed button lights with a small "A" while the matching `/Auto` mode is on, and tapping a speed keeps Auto as it is. Tap the lit speed again while Auto is on for full Auto (only Auto lit); switching Auto off from full Auto picks the middle speed. Units with only a plain `Auto` (most splits) keep one button per mode. Turn it off with `pair_auto: false`.
