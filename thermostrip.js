@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -545,8 +545,6 @@ class ButtonRowFeature extends FeatureBase {
         opt.selected = o === current;
         sel.appendChild(opt);
       }
-      const c = this._color(current, s);
-      if (c) sel.style.background = `color-mix(in srgb, ${c} 30%, transparent)`;
       sel.addEventListener("change", () => this._set(sel.value));
       return;
     }
