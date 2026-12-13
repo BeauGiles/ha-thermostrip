@@ -213,6 +213,7 @@ More floor plan options:
 | `show_trend` | `true` | ↑ or ↓ when a reading has moved `trend_threshold` (0.3) over `trend_minutes` (30) |
 | `stale_minutes` | `120` | Fade a reading that hasn't updated for this long, and show its age |
 | `show_ac` | `true` | AC markers |
+| `tap` | `climate` | Tap opens the room's AC (its own unit first, else the zoned one); hold opens the sensor's history. `sensor` swaps them |
 
 ### Fan speeds with Auto variants
 

@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.4.1";
+const VERSION = "1.5.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -97,6 +97,9 @@ const ACTION = {
   defrosting: ["Defrosting", "heat"],
 };
 const sizeOf = (cfg) => SIZES[cfg.size] || SIZES.medium;
+// On in a working mode, but the compressor is resting (idle, or only the fan running).
+const isResting = (s) => !!s && !["off", "fan_only", "unavailable"].includes(s.state)
+  && ["idle", "fan"].includes(s.attributes.hvac_action);
 
 class Slider extends FeatureBase {
   static defaults = { min: 18, max: 28, size: "medium", show_current: true,
@@ -479,6 +482,8 @@ class Slider extends FeatureBase {
 
 // ---------------------------------------------------------------- button rows
 const ROW_CSS = `${BASE_CSS}
+  .row button.rest { animation: rest 2.6s ease-in-out infinite; }
+  @keyframes rest { 50% { opacity: 0.55; } }
   .row { display: flex; gap: 6px; height: 100%; container-type: inline-size; }
   /* Narrow cards: speed buttons drop their text and keep the fan, bars, moon or A. */
   @container (max-width: 460px) { .stack button.lv > span:not(.lvl) { display: none; } .stack button.lv { gap: 3px; } }
@@ -582,6 +587,7 @@ class ButtonRowFeature extends FeatureBase {
       const wasOn = b.classList.contains("on");
       b.classList.toggle("on", on);
       b.classList.toggle("off", o === "off");
+      b.classList.toggle("rest", on && this._label === "Mode" && o === s.state && isResting(s));
       b.setAttribute("aria-pressed", on);
       b.style.background = on && o !== "off" ? this._color(o, s) : "";
       const icon = b.querySelector("ha-icon");
@@ -1035,6 +1041,8 @@ class ThermostripCard extends HTMLElement {
       this.shadowRoot.innerHTML = `<style>
         ha-card { position: relative; overflow: hidden; padding: 14px 12px 12px; transition: background 0.4s; }
         .body { display: flex; flex-direction: column; gap: 10px; }
+        .edge.rest { animation: rest 2.6s ease-in-out infinite; }
+        @keyframes rest { 50% { opacity: 0.35; } }
         .edge { position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: transparent; transition: background 0.4s; }
         .part[hidden] { display: none; }
         .warn { padding: 8px; color: var(--error-color); }
@@ -1068,9 +1076,11 @@ class ThermostripCard extends HTMLElement {
     // Mode colour: an edge or a faint tint while running, fainter while idle, none when off.
     const action = s.attributes.hvac_action;
     const running = !off && action && !["idle", "off"].includes(action);
-    const colour = off ? "" : MODE_COLOR[(ACTION[action] || [])[1] || s.state] || "";
+    const resting = isResting(s);
+    const colour = off ? "" : MODE_COLOR[resting ? s.state : (ACTION[action] || [])[1] || s.state] || "";
     const accent = c.accent || "edge";
-    const strength = running ? 100 : 40;
+    const strength = resting ? 70 : running ? 100 : 40;
+    this.shadowRoot.querySelector(".edge").classList.toggle("rest", resting);
     const card = this.shadowRoot.querySelector("ha-card");
     this.shadowRoot.querySelector(".edge").style.background =
       accent === "edge" && colour ? `color-mix(in srgb, ${colour} ${strength}%, transparent)` : "transparent";
@@ -1294,11 +1304,23 @@ class ThermostripFloorplan extends HTMLElement {
         <div class="plans">${levels}</div>
         <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div></ha-card>`;
       this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); }));
-      this.shadowRoot.querySelectorAll(".room").forEach((g) => g.addEventListener("click", () => {
+      // Tap: the room's AC (its own unit first, else a zoned one). Hold, or rooms without AC: the sensor.
+      const open = (id) => id && this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
+      const sensor = (r) => this._read(this._mode === "hum" ? r.humidity : r.entity).id;
+      const ac = (r) => {
+        const list = [].concat(r.climate || []).map((x) => (typeof x === "string" ? { entity: x } : x));
+        return (list.find((x) => !x.zone) || list[0] || {}).entity;
+      };
+      this.shadowRoot.querySelectorAll(".room").forEach((g) => {
         const r = c.levels[g.dataset.l].rooms[g.dataset.r];
-        const id = this._read(this._mode === "hum" ? r.humidity : r.entity).id;
-        if (id) this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
-      }));
+        let timer, held = false;
+        g.addEventListener("pointerdown", () => { held = false; timer = setTimeout(() => { held = true; open(sensor(r)); }, 500); });
+        for (const ev of ["pointerup", "pointerleave", "pointercancel"]) g.addEventListener(ev, () => clearTimeout(timer));
+        g.addEventListener("click", () => {
+          if (held) return;
+          open(c.tap === "sensor" ? sensor(r) || ac(r) : ac(r) || sensor(r));
+        });
+      });
     }
     const hum = this._mode === "hum" && hasHum;
     const lo = hum ? c.humidity_min : c.min, hi = hum ? c.humidity_max : c.max, stops = hum ? HUM_STOPS : HEAT_STOPS;
