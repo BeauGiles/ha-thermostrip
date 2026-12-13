@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.5.0";
+const VERSION = "1.5.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -572,7 +572,14 @@ class ButtonRowFeature extends FeatureBase {
         if (this._meta(o)[3] !== undefined) b.classList.add("lv");
         b.title = label;
         b.innerHTML = `<ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${label}</span>` : ""}${levelHtml(this._meta(o)[3], this._meta(o)[4])}<sup class="pa" hidden style="font-size:0.7em;font-weight:700;margin-left:1px;align-self:flex-start">A</sup>`;
-        b.addEventListener("click", () => this._set(o));
+        // A button can also have a hold action (fan Auto: hold for full Auto).
+        let timer, held = false;
+        if (this._hold) {
+          b.addEventListener("pointerdown", () => { held = false; timer = setTimeout(() => { held = true; this._hold(o); }, 500); });
+          for (const ev of ["pointerup", "pointerleave", "pointercancel"]) b.addEventListener(ev, () => clearTimeout(timer));
+          b.addEventListener("contextmenu", (e) => e.preventDefault());
+        }
+        b.addEventListener("click", () => { if (held) { held = false; return; } this._set(o); });
         row.appendChild(b);
       }
     }
@@ -695,6 +702,13 @@ class FanSpeeds extends ButtonRowFeature {
     if (o === "__auto") return (this._config.labels || {}).Auto || "Auto";
     return super._text(o);
   }
+  // Hold Auto for full Auto, where the unit has both full Auto and speed/Auto modes.
+  _hold(o) {
+    const st = o === "__auto" && this._entity && this._state(this._entity);
+    if (!st || !st.p.plain) return this._set(o);  // no full Auto to offer: a hold is just a tap
+    if (navigator.vibrate) navigator.vibrate(15);
+    this._hass.callService("climate", "set_fan_mode", { entity_id: this._entity.entity_id, fan_mode: st.p.plain });
+  }
   _current(s) { return s.attributes.fan_mode; }
   _meta(m) { return FAN_META[String(m === "__auto" ? "auto" : m).toLowerCase()] || ["mdi:fan", m, 1.5, undefined]; }
   // Fan buttons follow the running mode's colour, so the card reads as one.
@@ -717,9 +731,9 @@ class FanSpeeds extends ButtonRowFeature {
           m = speeds[Math.floor((speeds.length - 1) / 2)];
         }
         if (!m) return;
-      } else if (st.auto && m === st.speed && plain) m = plain;  // tap the lit speed again: full Auto
-      else if (st.auto && pairs[m]) m = pairs[m];
+      } else if (st.auto && pairs[m]) m = pairs[m];
     }
+    if (m === this._entity.attributes.fan_mode) return;
     this._hass.callService("climate", "set_fan_mode", { entity_id: this._entity.entity_id, fan_mode: m });
   }
 }
