@@ -63,6 +63,17 @@ features:
 
 In a sections view, set the card's height to **auto** (`rows: auto`) so the tile grows to fit its features.
 
+To stop taps in the gaps between rows opening the climate dialog, turn off the tile's own tap (the title row's long-press still opens it):
+
+```yaml
+tap_action:
+  action: none
+hold_action:
+  action: none
+icon_tap_action:
+  action: none
+```
+
 ## Options
 
 All features take `size` (`small`, `medium` or `large`), which scales text, icons and button heights.
