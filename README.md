@@ -1,0 +1,129 @@
+# Thermostrip
+
+Flat climate controls for Home Assistant tile cards. Instead of a round dial, you get a title row, a flat target slider, colour-coded mode and fan buttons, and zone switches, all inside a normal tile card.
+
+![Thermostrip in dark mode](images/dark.png)
+![Thermostrip in light mode](images/light.png)
+
+Every piece is a tile card feature, so you add, remove and reorder them in the tile card's visual editor. Every option can be set there too.
+
+## Features
+
+| Type | What it does |
+|---|---|
+| `custom:thermostrip-header` | Title on the left, room temperature on the right. Can show the status in the middle. Long-press opens the full climate dialog. Can hide the tile's own icon and name. |
+| `custom:thermostrip-slider` | Target temperature on a flat bar between a minimum and maximum you choose, with − and + buttons. Drag or nudge; changes are sent when you let go. |
+| `custom:thermostrip-status` | A line like "Cooling to 24° · Med fan", coloured by mode. Can hide itself while idle. |
+| `custom:thermostrip-modes` | Colour-coded mode buttons (Off, Auto, Cool, Heat, Dry, Fan) with labels. Pick and order the modes. Or a dropdown. |
+| `custom:thermostrip-fan` | Fan speed buttons: a spinning fan, the label, and speed bars. Silence and Quiet get a moon. Or a dropdown. |
+| `custom:thermostrip-zones` | Zone switches as buttons with a coloured outline. Pulses amber if the unit is on but every zone is off. |
+
+Colours follow the current mode: blue for cool, orange for heat, purple for auto, amber for dry, teal for fan. The slider's fill is lighter in light mode so the number stays readable. Animations respect "reduce motion".
+
+## Install
+
+### HACS
+
+1. In HACS, open the menu and choose **Custom repositories**.
+2. Add `https://github.com/BeauGiles/thermostrip` with the type **Dashboard**.
+3. Install **Thermostrip** and refresh your browser.
+
+### Manual
+
+1. Download `thermostrip.js` from the latest release and put it in `/config/www/`.
+2. In **Settings > Dashboards > Resources**, add `/local/thermostrip.js` as a **JavaScript module**.
+3. Refresh your browser.
+
+## Example
+
+```yaml
+type: tile
+entity: climate.living_room
+grid_options:
+  columns: full
+  rows: auto
+features_position: bottom
+features:
+  - type: custom:thermostrip-header
+    title: Living Room
+    status: center
+  - type: custom:thermostrip-slider
+    min: 18
+    max: 28
+    readout: "off"
+  - type: custom:thermostrip-modes
+    hvac_modes: [off, heat_cool, cool, heat, dry, fan_only]
+  - type: custom:thermostrip-fan
+  - type: custom:thermostrip-zones
+    zones: [switch.zone_downstairs, switch.zone_upstairs]
+    labels:
+      switch.zone_downstairs: Downstairs
+      switch.zone_upstairs: Upstairs
+```
+
+In a sections view, set the card's height to **auto** (`rows: auto`) so the tile grows to fit its features.
+
+## Options
+
+All features take `size` (`small`, `medium` or `large`), which scales text, icons and button heights.
+
+### thermostrip-header
+
+| Option | Default | |
+|---|---|---|
+| `title` | entity name | Text on the left |
+| `show_temp` | `true` | Room temperature on the right |
+| `status` | `none` | `center` puts the status line in the middle |
+| `hide_header` | `true` | Hide the tile's own icon and name |
+
+### thermostrip-slider
+
+| Option | Default | |
+|---|---|---|
+| `min`, `max` | `18`, `28` | Ends of the scale |
+| `readout` | `both` | Big numbers above the bar: `both`, `room`, or `off` |
+| `title` | | Title beside the readout (use the header feature instead for more control) |
+| `show_action` | `true` | Show "Cooling", "Idle" and the arrow in the readout |
+| `show_buttons` | `true` | − and + buttons |
+| `show_current` | `true` | Mark the room temperature on the bar |
+| `show_progress` | `true` | Shade the gap between room and target |
+| `flow` | `true` | Animate the gap towards the target while running |
+| `show_scale` | `true` | Ticks and end labels |
+| `bar_strength` | `auto` | `auto` (follows light or dark theme), `soft`, `medium`, `solid` |
+| `hide_header` | `false` | Hide the tile's own icon and name |
+| `animate` | `true` | |
+
+### thermostrip-status
+
+| Option | Default | |
+|---|---|---|
+| `show_when` | `running` | `running`, `on`, or `always` |
+| `align` | `left` | `left`, `center`, `right` |
+| `show_target` | `true` | Include "to 24°" |
+| `show_fan` | `true` | Include the fan speed |
+| `colour` | `true` | Colour by mode, with a mode icon |
+
+### thermostrip-modes and thermostrip-fan
+
+| Option | Default | |
+|---|---|---|
+| `hvac_modes` / `fan_modes` | all | Which to show, in order |
+| `style` | `icons` | `icons` or `dropdown` |
+| `show_labels` | `true` | Labels go under the icon when there are more than five buttons |
+| `labels` | | Rename any of them, for example `labels: {Mid: Medium}` |
+| `animate` | `true` | |
+
+### thermostrip-zones
+
+| Option | Default | |
+|---|---|---|
+| `zones` | | Switches (or other on/off entities) to show |
+| `style` | `outline` | `outline` or `filled` |
+| `labels` | | Rename by entity ID |
+| `icons` | | Icon by entity ID |
+| `show_labels` | `true` | |
+| `animate` | `true` | |
+
+## Licence
+
+MIT

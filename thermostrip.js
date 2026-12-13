@@ -1,0 +1,911 @@
+// Thermostrip: flat climate controls for Home Assistant tile cards.
+// https://github.com/BeauGiles/thermostrip
+//   custom:thermostrip-header  title and room temperature, with an optional status in the middle
+//   custom:thermostrip-slider  target temperature on a flat scale, with − and + buttons
+//   custom:thermostrip-status  "Cooling to 24° · Med fan"
+//   custom:thermostrip-modes   colour-coded mode buttons
+//   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
+//   custom:thermostrip-zones   zone switches as buttons
+// Every option can be set in the visual editor.
+const VERSION = "1.0.0";
+
+const MODE_COLOR = {
+  cool: "#2b9af9",
+  heat: "#ff6a1f",
+  heat_cool: "#9c6ade",
+  auto: "#9c6ade",
+  dry: "#e8b10c",
+  fan_only: "#1fbfa6",
+};
+
+const MODE_META = {
+  heat: ["mdi:fire", "Heat"],
+  cool: ["mdi:snowflake", "Cool"],
+  heat_cool: ["mdi:sun-snowflake-variant", "Auto"],
+  auto: ["mdi:thermostat-auto", "Auto"],
+  dry: ["mdi:water-percent", "Dry"],
+  fan_only: ["mdi:fan", "Fan"],
+  off: ["mdi:power", "Off"],
+};
+
+// Fan speeds (Daikin names plus HA's generic ones): icon, label, spin seconds, speed bars.
+// The fan glyph spins; the speed bars beside it stay still. "A" marks auto.
+const FAN_META = {
+  auto: ["mdi:fan", "Auto", 1.6, "A"],
+  quiet: ["mdi:fan", "Quiet", 3, "M"],
+  silence: ["mdi:fan", "Silence", 3, "M"],
+  // Daikin split units: Silence plus speeds 1 to 5.
+  1: ["mdi:fan", "1", 2.8, 1, 5], 2: ["mdi:fan", "2", 2.2, 2, 5], 3: ["mdi:fan", "3", 1.6, 3, 5],
+  4: ["mdi:fan", "4", 1.1, 4, 5], 5: ["mdi:fan", "5", 0.7, 5, 5],
+  low: ["mdi:fan", "Low", 2.4, 1],
+  mid: ["mdi:fan", "Med", 1.4, 2],
+  medium: ["mdi:fan", "Med", 1.4, 2],
+  high: ["mdi:fan", "High", 0.7, 3],
+  "low/auto": ["mdi:fan", "Low A", 2.4, 1],
+  "mid/auto": ["mdi:fan", "Med A", 1.4, 2],
+  "high/auto": ["mdi:fan", "High A", 0.7, 3],
+};
+const levelHtml = (lvl, max = 3) => {
+  if (lvl === undefined) return "";
+  if (lvl === "A") return `<span class="lvl auto">A</span>`;
+  if (lvl === "M") return `<span class="lvl moon"><ha-icon icon="mdi:weather-night"></ha-icon></span>`;
+  const n = Array.from({ length: max }, (_, i) => i + 1);
+  return `<span class="lvl">${n.map((k) => `<i class="${k <= lvl ? "f" : ""}" style="height:${2 + k * (9 / max)}px"></i>`).join("")}</span>`;
+};
+
+const BASE_CSS = `
+  :host { display: block; height: var(--feature-height, 42px); }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes flicker { 0%,100% { transform: scale(1) } 30% { transform: scale(1.12,0.94) } 60% { transform: scale(0.95,1.08) } }
+  @keyframes drip { 0%,100% { transform: translateY(0) } 50% { transform: translateY(2px) } }
+  @keyframes breathe { 0%,100% { opacity: 1 } 50% { opacity: 0.55 } }
+  @keyframes pop { 0% { transform: scale(0.92) } 60% { transform: scale(1.04) } 100% { transform: scale(1) } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+`;
+
+const SIZE_FIELD = { name: "size", selector: { select: { mode: "dropdown", options: [
+  { value: "small", label: "Small" }, { value: "medium", label: "Medium" }, { value: "large", label: "Large" }] } } };
+
+class FeatureBase extends HTMLElement {
+  setConfig(config) {
+    if (!config) throw new Error("Invalid configuration");
+    this._config = { ...this.constructor.defaults, ...config };
+    this._key = "";
+    this._render();
+  }
+  set context(ctx) { this._ctx = ctx; this._render(); }
+  set stateObj(s) { this._stateObj = s; this._render(); }
+  set hass(hass) { this._hass = hass; this._render(); }
+  get _entity() {
+    const id = this._ctx?.entity_id;
+    return (id && this._hass?.states[id]) || this._stateObj;
+  }
+  get _animate() { return this._config.animate !== false; }
+  static getConfigElement() { return document.createElement("thermostrip-editor"); }
+}
+
+// ---------------------------------------------------------------- slider
+const SIZES = {
+  small: { bar: 42, big: 22, sub: 11, label: 12, stack: 10, icon: 20, row: 42 },
+  medium: { bar: 54, big: 28, sub: 13, label: 14, stack: 12, icon: 22, row: 52 },
+  large: { bar: 66, big: 34, sub: 15, label: 16, stack: 14, icon: 26, row: 62 },
+};
+const ACTION = {
+  cooling: ["Cooling", "cool"], heating: ["Heating", "heat"], drying: ["Drying", "dry"],
+  fan: ["Fan", "fan_only"], idle: ["Idle", null], off: ["Off", null], preheating: ["Preheating", "heat"],
+  defrosting: ["Defrosting", "heat"],
+};
+const sizeOf = (cfg) => SIZES[cfg.size] || SIZES.medium;
+
+class Slider extends FeatureBase {
+  static defaults = { min: 18, max: 28, size: "medium", show_current: true,
+    show_progress: true, flow: true, show_scale: true, show_buttons: true, animate: true, readout: "both", hide_header: false, show_action: true, bar_strength: "auto" };
+  static getStubConfig() { return { type: "custom:thermostrip-slider", min: 18, max: 28 }; }
+  static schema() {
+    return [
+      { type: "grid", name: "", schema: [
+        { name: "min", selector: { number: { min: 5, max: 35, step: 0.5, mode: "box", unit_of_measurement: "°" } } },
+        { name: "max", selector: { number: { min: 5, max: 35, step: 0.5, mode: "box", unit_of_measurement: "°" } } },
+      ] },
+      SIZE_FIELD,
+      { name: "readout", selector: { select: { mode: "dropdown", options: [
+        { value: "both", label: "Big target and room temperature" },
+        { value: "room", label: "Big room temperature only" },
+        { value: "off", label: "None (target on the bar)" }] } } },
+      { name: "title", selector: { text: {} } },
+      { name: "show_action", selector: { boolean: {} } },
+      { name: "hide_header", selector: { boolean: {} } },
+      { name: "bar_strength", selector: { select: { mode: "dropdown", options: [
+        { value: "auto", label: "Auto (follows light or dark theme)" }, { value: "soft", label: "Soft" },
+        { value: "medium", label: "Medium" }, { value: "solid", label: "Solid (same as the buttons)" }] } } },
+      { name: "show_current", selector: { boolean: {} } },
+      { name: "show_progress", selector: { boolean: {} } },
+      { name: "flow", selector: { boolean: {} } },
+      { name: "show_buttons", selector: { boolean: {} } },
+      { name: "show_scale", selector: { boolean: {} } },
+      { name: "animate", selector: { boolean: {} } },
+    ];
+  }
+
+  _build() {
+    this.attachShadow({ mode: "open" });
+    this.shadowRoot.innerHTML = `
+      <style>${BASE_CSS}
+        :host { height: auto; }
+        .head { display: flex; align-items: flex-end; justify-content: space-between; padding: 0 4px 6px; }
+        .head .side { display: flex; flex-direction: column; line-height: 1.1; }
+        .head .now { align-items: flex-end; text-align: right; }
+        .head.room { justify-content: flex-start; }
+        .head.room .now { align-items: flex-start; text-align: left; flex-direction: column-reverse; }
+        .head.room .mid { font-size: var(--big); font-weight: 500; }
+        .head.room .sub { margin: 0 0 2px; }
+        .ttl { font-size: calc(var(--big) * 0.62); font-weight: 500; color: var(--primary-text-color); align-self: center;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+        .head.titled { justify-content: space-between; align-items: center; gap: 12px; }
+        .head.titled.room .now { align-items: flex-end; text-align: right; flex-direction: column; }
+        .head.titled.room .sub { margin: 2px 0 0; }
+        .head.titled.plain .mid { font-size: calc(var(--big) * 0.62); }
+        .head.titled.plain .act { display: none; }
+        .big { font-size: var(--big); font-weight: 500; color: var(--primary-text-color);
+          font-variant-numeric: tabular-nums; transition: color 0.3s; }
+        .mid { font-size: calc(var(--big) * 0.72); font-weight: 400; color: var(--primary-text-color);
+          font-variant-numeric: tabular-nums; }
+        .sub { font-size: var(--sub); color: var(--secondary-text-color); margin-top: 2px;
+          display: flex; align-items: center; gap: 4px; }
+        .sub ha-icon { --mdc-icon-size: calc(var(--sub) + 3px); display: flex; }
+        .anim .sub ha-icon.going { animation: drip 1.6s ease-in-out infinite; }
+        .track { display: flex; gap: 6px; height: var(--bar); }
+        .nudge { flex: none; width: var(--bar); border: 0; border-radius: var(--feature-border-radius, 12px);
+          background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.06); color: var(--primary-text-color);
+          cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0;
+          transition: background 0.2s, transform 0.12s; }
+        .nudge:hover { background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.12); }
+        .nudge:active { transform: scale(0.9); }
+        .nudge ha-icon { --mdc-icon-size: 20px; display: flex; }
+        .bar { position: relative; flex: 1; border-radius: var(--feature-border-radius, 12px);
+          overflow: hidden; touch-action: none; cursor: pointer; outline: none;
+          background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.06); }
+        .bar:focus-visible { box-shadow: 0 0 0 2px var(--primary-color) inset; }
+        .fill { position: absolute; top: 0; bottom: 0; left: 0; opacity: var(--fill-op, 0.4);
+          transition: opacity 0.3s, width 0.35s cubic-bezier(.2,.8,.2,1), background 0.4s; }
+        .gap { position: absolute; top: 0; bottom: 0; opacity: 0;
+          transition: left 0.6s ease, width 0.6s ease, opacity 0.4s; }
+        .gap.show { opacity: 1; }
+        @keyframes flow-l { from { background-position: 0 0; } to { background-position: -48px 0; } }
+        @keyframes flow-r { from { background-position: 0 0; } to { background-position: 48px 0; } }
+        .anim .gap.flowing { background-image: linear-gradient(90deg, transparent 0 25%, rgba(255,255,255,0.16) 50%, transparent 75% 100%);
+          background-size: 48px 100%; }
+        .anim .gap.flowing.to-l { animation: flow-l 1.4s linear infinite; }
+        .anim .gap.flowing.to-r { animation: flow-r 1.4s linear infinite; }
+        .done { display: none; color: var(--success-color, #43a047); }
+        .done.show { display: inline-flex; }
+        .done ha-icon { --mdc-icon-size: calc(var(--sub) + 3px); display: flex; }
+        .tlabel .done ha-icon { --mdc-icon-size: 15px; }
+        .tick { position: absolute; bottom: 0; width: 1px; height: 5px;
+          background: var(--secondary-text-color); opacity: 0.4; }
+        .end { position: absolute; top: 50%; transform: translateY(-50%);
+          font-size: calc(var(--bar) * 0.24); color: var(--secondary-text-color); pointer-events: none; opacity: 0.8;
+          transition: opacity 0.2s; }
+        .end.lo { left: 10px; } .end.hi { right: 10px; }
+        .target { position: absolute; top: 6px; bottom: 6px; width: 4px; margin-left: -2px;
+          border-radius: 2px; background: var(--primary-text-color); pointer-events: none;
+          box-shadow: 0 0 0 2px rgba(0,0,0,0.25);
+          transition: left 0.35s cubic-bezier(.2,.8,.2,1), transform 0.15s; }
+        .dragging .target { transition: transform 0.15s; transform: scaleY(1.15) scaleX(1.4); }
+        .dragging .fill { transition: none; }
+        .tlabel { position: absolute; top: 50%; transform: translateY(-50%); font-size: calc(var(--bar) * 0.34); font-weight: 500;
+          color: var(--primary-text-color); pointer-events: none; white-space: nowrap; }
+        .current { position: absolute; top: 0; bottom: 0; width: 0;
+          border-left: 2px dotted var(--secondary-text-color); pointer-events: none;
+          transition: left 0.6s ease; }
+        .cdot { position: absolute; top: 2px; left: -5px; width: 0; height: 0;
+          border-left: 4px solid transparent; border-right: 4px solid transparent;
+          border-top: 6px solid var(--secondary-text-color); }
+        .edge { position: absolute; top: 0; bottom: 0; width: 18px; display: flex; align-items: center;
+          justify-content: center; pointer-events: none; }
+        .edge.hi { right: 0; background: linear-gradient(to left, rgba(255,106,31,0.45), transparent); }
+        .edge.lo { left: 0; background: linear-gradient(to right, rgba(43,154,249,0.45), transparent); }
+        .anim .edge.live { animation: breathe 2.4s ease-in-out infinite; }
+      </style>
+      <div class="wrap">
+        <div class="head">
+          <div class="ttl"></div>
+          <div class="side tgt"><span class="big"></span><span class="sub"><span>Target</span><span class="done d1"><ha-icon icon="mdi:check-circle"></ha-icon>reached</span></span></div>
+          <div class="side now"><span class="mid"></span><span class="sub act"><ha-icon></ha-icon><span></span></span></div>
+        </div>
+        <div class="track">
+          <button class="nudge minus" aria-label="Lower target"><ha-icon icon="mdi:minus"></ha-icon></button>
+          <div class="bar" tabindex="0" role="slider">
+            <div class="fill"></div>
+            <div class="gap"></div>
+            <div class="ticks"></div>
+            <span class="end lo"></span><span class="end hi"></span>
+            <div class="edge lo"></div><div class="edge hi"></div>
+            <div class="current"><div class="cdot"></div></div>
+            <div class="target"></div>
+            <span class="tlabel"><span class="tv"></span> <span class="done d2"><ha-icon icon="mdi:check-circle"></ha-icon></span></span>
+          </div>
+          <button class="nudge plus" aria-label="Raise target"><ha-icon icon="mdi:plus"></ha-icon></button>
+        </div>
+      </div>`;
+    const bar = this.shadowRoot.querySelector(".bar");
+    bar.addEventListener("pointerdown", (e) => {
+      bar.setPointerCapture(e.pointerId);
+      bar.classList.add("dragging");
+      this._drag = this._valueAt(e.clientX);
+      this._render();
+    });
+    bar.addEventListener("pointermove", (e) => {
+      if (this._drag === undefined) return;
+      this._drag = this._valueAt(e.clientX);
+      this._render();
+    });
+    const end = () => {
+      if (this._drag === undefined) return;
+      bar.classList.remove("dragging");
+      const v = this._drag;
+      this._drag = undefined;
+      this._pending = v;
+      this._send(v);
+    };
+    bar.addEventListener("pointerup", end);
+    bar.addEventListener("pointercancel", end);
+    const nudge = (dir) => {
+      const v = this._clamp(this._target() + dir * this._step());
+      this._pending = v;
+      this._render();
+      clearTimeout(this._kbTimer);
+      this._kbTimer = setTimeout(() => this._send(v), 700);
+    };
+    this.shadowRoot.querySelector(".minus").addEventListener("click", () => nudge(-1));
+    this.shadowRoot.querySelector(".plus").addEventListener("click", () => nudge(1));
+    bar.addEventListener("keydown", (e) => {
+      const dir = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+      if (!dir) return;
+      e.preventDefault();
+      nudge(dir);
+    });
+  }
+
+  _step() { return Number(this._entity?.attributes.target_temp_step) || 0.5; }
+  _clamp(v) { const { min, max } = this._config; return Math.min(max, Math.max(min, v)); }
+  _valueAt(x) {
+    const r = this.shadowRoot.querySelector(".bar").getBoundingClientRect();
+    const { min, max } = this._config;
+    const raw = min + ((x - r.left) / r.width) * (max - min);
+    const step = this._step();
+    return this._clamp(Math.round(raw / step) * step);
+  }
+  _target() {
+    if (this._drag !== undefined) return this._drag;
+    if (this._pending !== undefined) return this._pending;
+    return Number(this._entity?.attributes.temperature);
+  }
+  _send(v) {
+    const id = this._entity?.entity_id;
+    if (!id || !this._hass) return;
+    this._hass
+      .callService("climate", "set_temperature", { entity_id: id, temperature: v })
+      .finally(() => setTimeout(() => { this._pending = undefined; this._render(); }, 4000));
+  }
+  _pct(v) {
+    const { min, max } = this._config;
+    return ((Math.min(max, Math.max(min, v)) - min) / (max - min)) * 100;
+  }
+
+  // Hides the tile's own icon, name and state line. The tile card has no setting for
+  // this, so a style goes into the tile's shadow root; it is removed when switched off.
+  _tileHeader(hide) {
+    let n = this;
+    for (let i = 0; i < 8 && n; i++) {
+      n = n.getRootNode()?.host;
+      if (n?.tagName === "HUI-TILE-CARD") break;
+    }
+    const root = n?.tagName === "HUI-TILE-CARD" && n.shadowRoot;
+    if (!root) { if (hide && !this._retry) this._retry = setTimeout(() => { this._retry = 0; this._tileHeader(!!this._config?.hide_header); }, 300); return; }
+    let st = root.getElementById("thermostrip-hide-header");
+    if (hide && !st) {
+      st = document.createElement("style");
+      st.id = "thermostrip-hide-header";
+      st.textContent = `ha-tile-container > [slot=icon], ha-tile-container > [slot=info], .content { display: none !important; }
+        ha-tile-container { --tile-container-padding: 0; } .container > hui-card-features, ha-tile-container > [slot=features] { padding-top: 12px; }`;
+      root.appendChild(st);
+    } else if (!hide && st) st.remove();
+    const inner = root.querySelector("ha-tile-container")?.shadowRoot;
+    if (inner) {
+      let st2 = inner.getElementById("thermostrip-hide-header");
+      if (hide && !st2) {
+        st2 = document.createElement("style");
+        st2.id = "thermostrip-hide-header";
+        st2.textContent = `.content { display: none !important; } .container { padding-top: 0 !important; gap: 0 !important; }`;
+        inner.appendChild(st2);
+      } else if (!hide && st2) st2.remove();
+    }
+  }
+  _render() {
+    if (!this._config || !this._entity) return;
+    if (!this.shadowRoot) this._build();
+    if (!this._lp) {
+      // Long-press the title or temperatures for HA's full climate dialog (history, presets, swing).
+      this._lp = true;
+      const head = this.shadowRoot.querySelector(".head");
+      let timer;
+      const cancel = () => clearTimeout(timer);
+      head.addEventListener("pointerdown", () => {
+        cancel();
+        timer = setTimeout(() => {
+          navigator.vibrate?.(15);
+          this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: this._entity?.entity_id }, bubbles: true, composed: true }));
+        }, 500);
+      });
+      for (const ev of ["pointerup", "pointerleave", "pointercancel", "pointermove"]) head.addEventListener(ev, ev === "pointermove" ? (e) => { if (Math.abs(e.movementX) + Math.abs(e.movementY) > 6) cancel(); } : cancel);
+      head.addEventListener("contextmenu", (e) => e.preventDefault());
+      head.style.cursor = "pointer";
+      head.style.userSelect = "none";
+      head.style.webkitUserSelect = "none";
+    }
+    const s = this._entity;
+    const c = this._config;
+    const { min, max } = c;
+    const z = sizeOf(c);
+    this._tileHeader(!!c.hide_header);
+    const $ = (q) => this.shadowRoot.querySelector(q);
+    const fmt = (v) => `${Number.isInteger(v) ? v : v.toFixed(1)}°`;
+    this.style.setProperty("--bar", `${z.bar}px`);
+    this.style.setProperty("--big", `${z.big}px`);
+    this.style.setProperty("--sub", `${z.sub}px`);
+    const wrap = $(".wrap");
+    wrap.classList.toggle("anim", this._animate);
+    // readout: both | room | off. The older show_readout switch still works.
+    const readout = c.readout || (c.show_readout === false ? "off" : "both");
+    const roomOnly = readout === "room";
+    $(".head").style.display = readout === "off" ? "none" : "";
+    $(".tgt").style.display = roomOnly ? "none" : "";
+    $(".head").classList.toggle("room", roomOnly);
+    const title = (c.title || "").trim();
+    $(".ttl").textContent = title;
+    $(".ttl").style.display = title ? "" : "none";
+    $(".head").classList.toggle("titled", !!title);
+    // Title with the action switched off: one line, title and room temperature at the same size.
+    $(".head").classList.toggle("plain", !!title && roomOnly && c.show_action === false);
+    for (const b of this.shadowRoot.querySelectorAll(".nudge")) b.style.display = c.show_buttons ? "" : "none";
+
+    const ticks = $(".ticks");
+    const tickKey = `${min}-${max}-${c.show_scale}`;
+    if (ticks.dataset.key !== tickKey) {
+      ticks.dataset.key = tickKey;
+      ticks.innerHTML = "";
+      if (c.show_scale) {
+        for (let t = Math.ceil(min) + 1; t < max; t++) {
+          const d = document.createElement("div");
+          d.className = "tick";
+          d.style.left = `${this._pct(t)}%`;
+          ticks.appendChild(d);
+        }
+      }
+    }
+
+    const off = s.state === "off" || s.state === "unavailable";
+    const color = MODE_COLOR[s.state] || "var(--primary-color)";
+    const target = this._target();
+    const hasTarget = Number.isFinite(target);
+    const tp = hasTarget ? this._pct(target) : 0;
+    const fill = $(".fill");
+    fill.style.width = off || !hasTarget ? "0" : `${tp}%`;
+    fill.style.background = color;
+    // Bar strength: auto follows the theme (stronger on dark cards, lighter on white so the number stays readable).
+    const dark = this._hass?.themes?.darkMode ?? matchMedia("(prefers-color-scheme: dark)").matches;
+    const strength = { soft: 0.35, medium: 0.6, solid: 1 }[c.bar_strength] ?? (dark ? 0.55 : 0.32);
+    this.style.setProperty("--fill-op", strength);
+    const action = s.attributes.hvac_action;
+    const running = !off && action && !["idle", "off"].includes(action);
+    const idle = !off && action === "idle";
+    $(".target").style.display = hasTarget ? "" : "none";
+    $(".target").style.left = `${tp}%`;
+    $(".target").style.opacity = off ? 0.4 : 1;
+    // Light theme: the line takes the mode colour instead of heavy black.
+    $(".target").style.background = !dark && !off ? color : "";
+
+    // In-bar label only when the readout is hidden.
+    const tl = $(".tlabel");
+    tl.style.display = readout !== "both" && hasTarget ? "" : "none";
+    tl.querySelector(".tv").textContent = hasTarget ? fmt(target) : "";
+    // Reached: the unit has gone idle at its target, so everything rests and a tick shows.
+    for (const d of this.shadowRoot.querySelectorAll(".done")) d.classList.toggle("show", idle);
+    tl.style.left = tp < 60 ? `calc(${tp}% + 10px)` : "auto";
+    tl.style.right = tp < 60 ? "auto" : `calc(${100 - tp}% + 10px)`;
+
+    // Readout: big target on the left, room temperature and what the unit is doing on the right.
+    const big = $(".big");
+    big.textContent = hasTarget ? fmt(target) : "–";
+    big.style.color = off ? "var(--secondary-text-color)" : "";
+    const cur = Number(s.attributes.current_temperature);
+    const hasCur = Number.isFinite(cur);
+    $(".mid").textContent = hasCur ? fmt(cur) : "";
+    const [actText, actMode] = ACTION[action] || [off ? "Off" : "", null];
+    const act = $(".act");
+    const place = roomOnly && !c.title ? "Current temperature" : "Inside";
+    const showAct = c.show_action !== false && actText;
+    act.querySelector("span").textContent = hasCur ? `${place}${showAct ? ` · ${actText}` : ""}` : actText;
+    const arrow = c.show_action !== false && running && hasCur && hasTarget
+      ? (cur > target + 0.4 ? "mdi:arrow-down" : cur < target - 0.4 ? "mdi:arrow-up" : "") : "";
+    const icon = act.querySelector("ha-icon");
+    icon.style.display = arrow ? "" : "none";
+    if (arrow) icon.setAttribute("icon", arrow);
+    icon.className = arrow ? "going" : "";
+    act.style.color = c.show_action !== false && running && actMode ? MODE_COLOR[actMode] : "";
+
+    // Progress: the stretch still to go between the room and the target, flowing towards the target.
+    const gap = $(".gap");
+    const showGap = c.show_progress && hasCur && hasTarget && !off && Math.abs(cur - target) >= 0.5;
+    gap.classList.toggle("show", showGap);
+    if (showGap) {
+      const a = this._pct(Math.min(cur, target)), b = this._pct(Math.max(cur, target));
+      gap.style.left = `${a}%`;
+      gap.style.width = `${b - a}%`;
+      gap.style.background = `color-mix(in srgb, ${color} ${running ? 45 : 22}%, transparent)`;
+      gap.classList.toggle("flowing", running && c.flow);
+      gap.classList.toggle("to-l", cur > target);
+      gap.classList.toggle("to-r", cur < target);
+    }
+
+    // Room temperature on the bar: a marker inside the range, a glowing edge outside it.
+    const show = c.show_current && hasCur;
+    const inside = show && cur >= min && cur <= max;
+    $(".current").style.display = inside ? "" : "none";
+    if (inside) $(".current").style.left = `clamp(4px, ${this._pct(cur)}%, calc(100% - 6px))`;
+    $(".edge.hi").style.display = show && cur > max ? "" : "none";
+    $(".edge.lo").style.display = show && cur < min ? "" : "none";
+    for (const e of this.shadowRoot.querySelectorAll(".edge")) e.classList.toggle("live", running);
+    const near = (p) => inside && Math.abs(this._pct(cur) - p) < 7;
+    $(".end.lo").textContent = c.show_scale ? min : "";
+    $(".end.hi").textContent = c.show_scale ? max : "";
+    $(".end.lo").style.opacity = near(0) || (show && cur < min) ? 0 : "";
+    $(".end.hi").style.opacity = near(100) || (show && cur > max) ? 0 : "";
+
+    const bar = $(".bar");
+    bar.setAttribute("aria-valuemin", min);
+    bar.setAttribute("aria-valuemax", max);
+    if (hasTarget) bar.setAttribute("aria-valuenow", target);
+    bar.setAttribute("aria-label", `${s.attributes.friendly_name || "Climate"} target temperature`);
+  }
+}
+
+// ---------------------------------------------------------------- button rows
+const ROW_CSS = `${BASE_CSS}
+  .row { display: flex; gap: 6px; height: 100%; }
+  button { position: relative; flex: 1 1 0; min-width: 0; border: 0; margin: 0; padding: 0; cursor: pointer;
+    border-radius: var(--feature-border-radius, 12px);
+    background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.06);
+    color: var(--secondary-text-color); display: flex; align-items: center; justify-content: center;
+    gap: 6px; font: inherit; overflow: hidden;
+    transition: background 0.25s ease, color 0.25s ease, transform 0.12s ease; }
+  button:hover { background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.1); }
+  button:active { transform: scale(0.94); }
+  button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+  button ha-icon { --mdc-icon-size: var(--icon, 22px); display: flex; flex: none; }
+  .ico { display: flex; align-items: flex-end; gap: 2px; flex: none; }
+  .lvl { flex: none; display: flex; align-items: flex-end; gap: 1.5px; height: 11px; margin-bottom: 1px; }
+  .lvl i { width: 3px; border-radius: 1px; background: currentColor; opacity: 0.3; }
+  .lvl i.f { opacity: 1; }
+  .lvl.auto { font-size: 10px; font-weight: 700; line-height: 11px; }
+  .lvl.moon { height: auto; margin-bottom: 0; }
+  .lvl.moon ha-icon { --mdc-icon-size: 14px; }
+  button span { font-size: var(--label, 14px); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stack button { flex-direction: column; gap: 0; }
+  .stack button span { font-size: var(--stack, 12px); line-height: 1.2; }
+  button.on { color: #fff; }
+  .anim button.on { animation: pop 0.3s ease; }
+  button.on.off { color: var(--primary-text-color); background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.22); }
+  .anim button.on ha-icon.spin { animation: spin var(--spin, 1.5s) linear infinite; }
+  .anim button.on ha-icon.flicker { animation: flicker 1.4s ease-in-out infinite; transform-origin: 50% 90%; }
+  .anim button.on ha-icon.drip { animation: drip 1.6s ease-in-out infinite; }
+  .anim button.on ha-icon.breathe { animation: breathe 2.4s ease-in-out infinite; }
+  select { width: 100%; height: 100%; border: 0; border-radius: var(--feature-border-radius, 12px);
+    padding: 0 14px; font: inherit; font-size: var(--label, 14px); color: var(--primary-text-color);
+    background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.06); cursor: pointer;
+    transition: background 0.25s; }
+`;
+
+class ButtonRowFeature extends FeatureBase {
+  // A name from the editor's "Rename labels" wins over the built-in one.
+  _text(o) { return (this._config.labels || {})[o] || this._meta(o)[1]; }
+  static renameField(modes, meta) {
+    return { type: "expandable", name: "labels", title: "Rename labels", schema: modes.map((m) =>
+      ({ name: m, hint: `${meta(m)} (default)`, selector: { text: {} } })) };
+  }
+  _render() {
+    const s = this._entity;
+    if (!this._config || !s) return;
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    const z = sizeOf(this._config);
+    this.style.height = `${z.row}px`;
+    this.style.setProperty("--icon", `${z.icon}px`);
+    this.style.setProperty("--label", `${z.label}px`);
+    this.style.setProperty("--stack", `${z.stack}px`);
+    const options = this._options(s);
+    const current = this._current(s);
+    const key = JSON.stringify([options, current, s.state, s.attributes.hvac_action, this._config]);
+    if (key === this._key) return;
+    const changedOnly = this._key && this._lastOptions === JSON.stringify(options) && this._lastCfg === JSON.stringify(this._config);
+    this._key = key;
+    this._lastOptions = JSON.stringify(options);
+    this._lastCfg = JSON.stringify(this._config);
+
+    if (this._config.style === "dropdown") {
+      this.shadowRoot.innerHTML = `<style>${ROW_CSS}</style><select aria-label="${this._label}"></select>`;
+      const sel = this.shadowRoot.querySelector("select");
+      for (const o of options) {
+        const opt = document.createElement("option");
+        opt.value = o;
+        opt.textContent = this._text(o);
+        opt.selected = o === current;
+        sel.appendChild(opt);
+      }
+      const c = this._color(current, s);
+      if (c) sel.style.background = `color-mix(in srgb, ${c} 30%, transparent)`;
+      sel.addEventListener("change", () => this._set(sel.value));
+      return;
+    }
+
+    // Labels sit beside the icon when there is room, under it when the row is busy.
+    const labels = this._config.show_labels !== false;
+    const stack = labels && options.length > 5;
+    if (!changedOnly) {
+      this.shadowRoot.innerHTML = `<style>${ROW_CSS}</style><div class="row" role="group" aria-label="${this._label}"></div>`;
+      const row = this.shadowRoot.querySelector(".row");
+      for (const o of options) {
+        const icon = this._meta(o)[0], label = this._text(o);
+        const b = document.createElement("button");
+        b.dataset.value = o;
+        b.title = label;
+        b.innerHTML = `<ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${label}</span>` : ""}${levelHtml(this._meta(o)[3], this._meta(o)[4])}`;
+        b.addEventListener("click", () => this._set(o));
+        row.appendChild(b);
+      }
+    }
+    const row = this.shadowRoot.querySelector(".row");
+    row.classList.toggle("stack", stack);
+    row.classList.toggle("anim", this._animate);
+    for (const b of row.querySelectorAll("button")) {
+      const o = b.dataset.value;
+      const on = o === current;
+      const wasOn = b.classList.contains("on");
+      b.classList.toggle("on", on);
+      b.classList.toggle("off", o === "off");
+      b.setAttribute("aria-pressed", on);
+      b.style.background = on && o !== "off" ? this._color(o, s) : "";
+      const icon = b.querySelector("ha-icon");
+      icon.className = on ? this._motion(o, s) : "";
+      icon.style.setProperty("--spin", `${this._meta(o)[2] || 1.5}s`);
+      if (on && !wasOn && this._animate) { b.style.animation = "none"; void b.offsetWidth; b.style.animation = ""; }
+    }
+  }
+}
+
+class Modes extends ButtonRowFeature {
+  static defaults = { show_labels: true, style: "icons", size: "medium", animate: true };
+  static getStubConfig() { return { type: "custom:thermostrip-modes" }; }
+  static schema(entity) {
+    const modes = entity?.attributes.hvac_modes || Object.keys(MODE_META);
+    return [
+      { name: "hvac_modes", selector: { select: { multiple: true, reorder: true, mode: "list",
+        options: modes.map((m) => ({ value: m, label: (MODE_META[m] || [0, m])[1] })) } } },
+      { name: "style", selector: { select: { mode: "dropdown", options: [
+        { value: "icons", label: "Buttons" }, { value: "dropdown", label: "Dropdown" }] } } },
+      SIZE_FIELD,
+      { name: "show_labels", selector: { boolean: {} } },
+      { name: "animate", selector: { boolean: {} } },
+      ButtonRowFeature.renameField(modes, (m) => (MODE_META[m] || [0, m])[1]),
+    ];
+  }
+  get _label() { return "Mode"; }
+  _options(s) {
+    const all = s.attributes.hvac_modes || [];
+    const pick = this._config.hvac_modes;
+    return pick && pick.length ? pick.filter((m) => all.includes(m)) : all;
+  }
+  _current(s) { return s.state; }
+  _meta(m) { return MODE_META[m] || ["mdi:thermostat", m]; }
+  _color(m) { return MODE_COLOR[m]; }
+  _motion(m, s) {
+    const running = s.attributes.hvac_action && !["idle", "off"].includes(s.attributes.hvac_action);
+    const motion = { cool: "breathe", heat: "flicker", dry: "drip", fan_only: "spin", heat_cool: "breathe", auto: "breathe" };
+    return running ? motion[m] || "" : "";
+  }
+  _set(m) {
+    this._hass.callService("climate", "set_hvac_mode", { entity_id: this._entity.entity_id, hvac_mode: m });
+  }
+}
+
+class FanSpeeds extends ButtonRowFeature {
+  static defaults = { show_labels: true, style: "icons", size: "medium", animate: true };
+  static getStubConfig() { return { type: "custom:thermostrip-fan" }; }
+  static schema(entity) {
+    const modes = entity?.attributes.fan_modes || ["Auto", "Low", "Mid", "High"];
+    return [
+      { name: "fan_modes", selector: { select: { multiple: true, reorder: true, mode: "list",
+        options: modes.map((m) => ({ value: m, label: (FAN_META[String(m).toLowerCase()] || [0, m])[1] })) } } },
+      { name: "style", selector: { select: { mode: "dropdown", options: [
+        { value: "icons", label: "Buttons" }, { value: "dropdown", label: "Dropdown" }] } } },
+      SIZE_FIELD,
+      { name: "show_labels", selector: { boolean: {} } },
+      { name: "animate", selector: { boolean: {} } },
+      ButtonRowFeature.renameField(modes, (m) => (FAN_META[String(m).toLowerCase()] || [0, m])[1]),
+    ];
+  }
+  get _label() { return "Fan speed"; }
+  _options(s) {
+    const all = s.attributes.fan_modes || [];
+    const pick = this._config.fan_modes;
+    return pick && pick.length ? pick.filter((m) => all.includes(m)) : all;
+  }
+  _current(s) { return s.attributes.fan_mode; }
+  _meta(m) { return FAN_META[String(m).toLowerCase()] || ["mdi:fan", m, 1.5, undefined]; }
+  // Fan buttons follow the running mode's colour, so the card reads as one.
+  _color(_m, s) { return MODE_COLOR[s.state] || "var(--primary-color)"; }
+  // The selected fan spins at its speed while the unit is working; it rests once idle.
+  _motion(_m, s) {
+    const a = s.attributes.hvac_action;
+    return s.state !== "off" && (s.state === "fan_only" || (a && !["idle", "off"].includes(a))) ? "spin" : "";
+  }
+  _set(m) {
+    this._hass.callService("climate", "set_fan_mode", { entity_id: this._entity.entity_id, fan_mode: m });
+  }
+}
+
+// ---------------------------------------------------------------- zones
+// Zone switches (or any on/off entity) as buttons inside the climate tile.
+// A zone that is on takes the running mode's colour.
+class Zones extends FeatureBase {
+  static defaults = { size: "medium", show_labels: true, animate: true, style: "outline" };
+  static getStubConfig() { return { type: "custom:thermostrip-zones", zones: [] }; }
+  static schema(_entity, cfg) {
+    const ids = cfg?.zones || [];
+    return [
+      { name: "zones", selector: { entity: { multiple: true, domain: ["switch", "input_boolean", "fan", "climate", "cover"] } } },
+      { name: "style", selector: { select: { mode: "dropdown", options: [
+        { value: "outline", label: "Coloured outline" }, { value: "filled", label: "Filled" }] } } },
+      SIZE_FIELD,
+      { name: "show_labels", selector: { boolean: {} } },
+      { name: "animate", selector: { boolean: {} } },
+      { type: "expandable", name: "labels", title: "Rename labels", schema: ids.map((id) =>
+        ({ name: id, hint: `${id} (default: its name)`, selector: { text: {} } })) },
+      { type: "expandable", name: "icons", title: "Icons", schema: ids.map((id) =>
+        ({ name: id, hint: id, selector: { icon: {} } })) },
+    ];
+  }
+  _render() {
+    const s = this._entity, h = this._hass;
+    if (!this._config || !s || !h) return;
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    const z = sizeOf(this._config);
+    this.style.height = `${z.row}px`;
+    this.style.setProperty("--icon", `${z.icon}px`);
+    this.style.setProperty("--label", `${z.label}px`);
+    const ids = (this._config.zones || []).filter((id) => h.states[id]);
+    const key = JSON.stringify([ids.map((id) => h.states[id].state), s.state, this._config]);
+    if (key === this._key) return;
+    this._key = key;
+    const color = s.state === "off" ? "var(--secondary-text-color)" : MODE_COLOR[s.state] || "var(--primary-color)";
+    const labels = this._config.show_labels !== false;
+    // Outline: a zone that is on gets a coloured border, tint and icon, so it reads apart from the mode buttons.
+    // The unit is running but every zone is shut: nothing is being conditioned, so the row pulses amber.
+    const allOff = s.state !== "off" && s.state !== "unavailable" && ids.length > 0 &&
+      ids.every((id) => !["on", "open"].includes(h.states[id].state));
+    const look = (on) => allOff ? "color:#e8b10c;box-shadow:inset 0 0 0 2px #e8b10c;background:color-mix(in srgb, #e8b10c 12%, transparent)"
+      : !on ? "" : this._config.style === "filled"
+      ? (s.state !== "off" ? `background:${color}` : "background:rgba(var(--rgb-primary-text-color,255,255,255),0.22)")
+      : `color:${color};box-shadow:inset 0 0 0 2px ${color};background:color-mix(in srgb, ${color} 14%, transparent)`;
+    const row = `<div class="row ${this._animate ? "anim" : ""}" role="group" aria-label="Zones">${ids.map((id) => {
+      const st = h.states[id], on = st.state === "on" || st.state === "open";
+      const name = (this._config.labels || {})[id] || st.attributes.friendly_name || id;
+      const icon = (this._config.icons || {})[id] || st.attributes.icon || (on ? "mdi:home" : "mdi:home-outline");
+      return `<button data-id="${id}" class="${on ? "on" : ""}${allOff ? " warn" : ""}" aria-pressed="${on}" title="${allOff ? `${name}: all zones are off` : name}"
+        style="${look(on)}">
+        <ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${name}</span>` : ""}</button>`;
+    }).join("")}</div>`;
+    this.shadowRoot.innerHTML = `<style>${ROW_CSS}
+      .anim button.warn { animation: breathe 1.8s ease-in-out infinite; }</style>${ids.length ? row : ""}`;
+    for (const b of this.shadowRoot.querySelectorAll("button"))
+      b.addEventListener("click", () => h.callService("homeassistant", "toggle", { entity_id: b.dataset.id }));
+  }
+}
+
+// ---------------------------------------------------------------- title row
+// Title on the left, room temperature on the right, same size. Its own feature so other
+// rows (like the status line) can sit between it and the slider. Long-press opens HA's dialog.
+class Header extends FeatureBase {
+  static defaults = { size: "medium", show_temp: true, hide_header: true };
+  static getStubConfig() { return { type: "custom:thermostrip-header" }; }
+  static schema() {
+    return [
+      { name: "title", selector: { text: {} } },
+      { name: "show_temp", selector: { boolean: {} } },
+      { name: "status", selector: { select: { mode: "dropdown", options: [
+        { value: "none", label: "None" }, { value: "center", label: "In the middle of the title row" }] } } },
+      SIZE_FIELD,
+      { name: "hide_header", selector: { boolean: {} } },
+    ];
+  }
+  _render() {
+    const s = this._entity, c = this._config;
+    if (!c || !s) return;
+    if (!this.shadowRoot) {
+      this.attachShadow({ mode: "open" });
+      this.shadowRoot.innerHTML = `<style>
+        :host { display: block; }
+        .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 4px;
+          font-size: var(--t); font-weight: 500; color: var(--primary-text-color); line-height: 1.2;
+          cursor: pointer; user-select: none; -webkit-user-select: none; }
+        .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+        .temp { flex: none; }
+        .row.mid { display: grid; grid-template-columns: 1fr auto 1fr; }
+        .row.mid .name { grid-column: 1; }
+        .row.mid .st { grid-column: 2; }
+        .row.mid .temp { grid-column: 3; justify-self: end; }
+        .st { display: none; min-width: 0; }
+        .row.mid .st { display: block; }
+      </style><div class="row"><span class="name"></span><thermostrip-status class="st"></thermostrip-status><span class="temp"></span></div>`;
+      const row = this.shadowRoot.querySelector(".row");
+      let timer;
+      const cancel = () => clearTimeout(timer);
+      row.addEventListener("pointerdown", () => {
+        cancel();
+        timer = setTimeout(() => {
+          navigator.vibrate?.(15);
+          this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: this._entity?.entity_id }, bubbles: true, composed: true }));
+        }, 500);
+      });
+      for (const ev of ["pointerup", "pointerleave", "pointercancel"]) row.addEventListener(ev, cancel);
+      row.addEventListener("pointermove", (e) => { if (Math.abs(e.movementX) + Math.abs(e.movementY) > 6) cancel(); });
+      row.addEventListener("contextmenu", (e) => e.preventDefault());
+    }
+    this._tileHeader(c.hide_header !== false);
+    // Status in the middle reuses the status-line feature, centred, a step smaller than the title.
+    const mid = c.status === "center";
+    this.shadowRoot.querySelector(".row").classList.toggle("mid", mid);
+    if (mid) {
+      const st = this.shadowRoot.querySelector(".st");
+      const cfg = JSON.stringify({ size: c.size });
+      // The status element may not be defined yet on first load; render again once it is.
+      if (!st.setConfig) { customElements.whenDefined("thermostrip-status").then(() => { this._key = ""; this._render(); }); return; }
+      if (st._cfgKey !== cfg) { st._cfgKey = cfg; st.setConfig({ type: "custom:thermostrip-status", align: "center", show_when: "on", size: c.size === "large" ? "medium" : "small" }); }
+      st.context = this._ctx;
+      if (this._hass) st.hass = this._hass;
+      else st.stateObj = s;
+    }
+    this.style.setProperty("--t", `${Math.round(sizeOf(c).big * 0.62)}px`);
+    this.shadowRoot.querySelector(".name").textContent = (c.title || "").trim() || s.attributes.friendly_name || "";
+    const cur = Number(s.attributes.current_temperature);
+    const t = this.shadowRoot.querySelector(".temp");
+    t.textContent = c.show_temp !== false && Number.isFinite(cur) ? `${Number.isInteger(cur) ? cur : cur.toFixed(1)}°` : "";
+  }
+}
+
+// ---------------------------------------------------------------- status line
+// "Cooling to 24° · Med fan" as its own feature, so it can sit anywhere in the tile.
+class Status extends FeatureBase {
+  static defaults = { size: "medium", show_when: "running", show_target: true, show_fan: true, align: "left", colour: true };
+  static getStubConfig() { return { type: "custom:thermostrip-status" }; }
+  static schema() {
+    return [
+      { name: "show_when", selector: { select: { mode: "dropdown", options: [
+        { value: "running", label: "Only while heating, cooling or drying" },
+        { value: "on", label: "Whenever the unit is on" }, { value: "always", label: "Always (shows Off too)" }] } } },
+      { name: "align", selector: { select: { mode: "dropdown", options: [
+        { value: "left", label: "Left" }, { value: "center", label: "Centre" }, { value: "right", label: "Right" }] } } },
+      SIZE_FIELD,
+      { name: "show_target", selector: { boolean: {} } },
+      { name: "show_fan", selector: { boolean: {} } },
+      { name: "colour", selector: { boolean: {} } },
+    ];
+  }
+  _render() {
+    const s = this._entity, c = this._config;
+    if (!c || !s) return;
+    if (!this.shadowRoot) {
+      this.attachShadow({ mode: "open" });
+      this.shadowRoot.innerHTML = `<style>
+        :host { display: block; }
+        .line { display: flex; align-items: center; gap: 6px; padding: 0 4px; font-size: var(--sub); font-weight: 500;
+          color: var(--secondary-text-color); white-space: nowrap; overflow: hidden; transition: color 0.3s; }
+        .line span { overflow: hidden; text-overflow: ellipsis; }
+        .line ha-icon { --mdc-icon-size: calc(var(--sub) + 4px); display: flex; flex: none; }
+      </style><div class="line"><ha-icon></ha-icon><span></span></div>`;
+    }
+    const z = sizeOf(c);
+    this.style.setProperty("--sub", `${Math.round(z.sub * 1.1)}px`);
+    const off = s.state === "off" || s.state === "unavailable";
+    const action = s.attributes.hvac_action;
+    const running = !off && action && !["idle", "off"].includes(action);
+    const show = c.show_when === "always" || (c.show_when === "on" ? !off : running);
+    this.style.display = show ? "" : "none";
+    if (!show) return;
+    const [actText, actMode] = ACTION[action] || [off ? "Off" : (MODE_META[s.state] || [0, s.state])[1], null];
+    const t = Number(s.attributes.temperature);
+    const parts = [];
+    let head = actText || "";
+    if (c.show_target !== false && !off && Number.isFinite(t)) head += `${head ? " to " : ""}${Number.isInteger(t) ? t : t.toFixed(1)}°`;
+    if (head) parts.push(head);
+    const fan = s.attributes.fan_mode;
+    if (c.show_fan !== false && !off && fan) parts.push(`${(FAN_META[String(fan).toLowerCase()] || [0, fan])[1]} fan`);
+    const line = this.shadowRoot.querySelector(".line");
+    line.style.justifyContent = { center: "center", right: "flex-end" }[c.align] || "flex-start";
+    line.querySelector("span").textContent = parts.join(" · ");
+    const mode = actMode || (running ? s.state : null);
+    line.style.color = c.colour !== false && mode && MODE_COLOR[mode] ? MODE_COLOR[mode] : "";
+    const icon = line.querySelector("ha-icon");
+    const ic = (MODE_META[mode] || [])[0];
+    icon.style.display = ic ? "" : "none";
+    if (ic) icon.setAttribute("icon", ic);
+  }
+}
+
+Header.prototype._tileHeader = Slider.prototype._tileHeader;
+
+// ---------------------------------------------------------------- visual editor
+const LABELS = {
+  min: "Scale start", max: "Scale end", 
+  show_scale: "Show scale and ticks", size: "Text size", show_readout: "Show big target and room temperature", readout: "Readout above the bar", show_buttons: "Show − and + buttons", hide_header: "Hide the tile's icon and name", title: "Title beside the readout", bar_strength: "Bar colour strength", show_action: "Show what the unit is doing (Cooling, Idle…)", show_current: "Mark room temperature on the bar", show_progress: "Shade the gap between room and target", flow: "Flow towards the target while running", animate: "Animate", hvac_modes: "Modes (tick and drag to order)",
+  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
+};
+const FEATURES = {
+  "custom:thermostrip-slider": Slider,
+  "custom:thermostrip-modes": Modes,
+  "custom:thermostrip-fan": FanSpeeds,
+  "custom:thermostrip-zones": Zones,
+  "custom:thermostrip-status": Status,
+  "custom:thermostrip-header": Header,
+};
+
+class Editor extends HTMLElement {
+  setConfig(config) { this._config = config; this._render(); }
+  set hass(hass) { this._hass = hass; this._render(); }
+  set context(ctx) { this._ctx = ctx; this._render(); }
+  _render() {
+    if (!this._config || !this._hass) return;
+    const cls = FEATURES[this._config.type];
+    if (!cls) return;
+    if (!this._form) {
+      this._form = document.createElement("ha-form");
+      this._form.computeLabel = (s) => s.hint || LABELS[s.name] || s.name;
+      this._form.addEventListener("value-changed", (e) => {
+        const config = { ...e.detail.value, type: this._config.type };
+        // Drop cleared names so the built-in label comes back.
+        if (config.labels) {
+          const l = Object.fromEntries(Object.entries(config.labels).filter(([, v]) => v && String(v).trim()));
+          if (Object.keys(l).length) config.labels = l; else delete config.labels;
+        }
+        this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
+      });
+      this.appendChild(this._form);
+    }
+    const entity = this._hass.states[this._ctx?.entity_id];
+    this._form.hass = this._hass;
+    this._form.schema = cls.schema(entity, this._config);
+    this._form.data = { ...cls.defaults, ...this._config };
+  }
+}
+
+// ---------------------------------------------------------------- registration
+if (!customElements.get("thermostrip-editor")) customElements.define("thermostrip-editor", Editor);
+window.customCardFeatures = window.customCardFeatures || [];
+const TYPES = [
+  ["thermostrip-header", Header, "Thermostrip title row", "Name and room temperature, with an optional status in the middle"],
+  ["thermostrip-slider", Slider, "Thermostrip slider", "Flat target temperature slider with − and + buttons"],
+  ["thermostrip-status", Status, "Thermostrip status line", "Cooling to 24° · Med fan"],
+  ["thermostrip-modes", Modes, "Thermostrip modes", "Colour-coded mode buttons"],
+  ["thermostrip-fan", FanSpeeds, "Thermostrip fan speeds", "Fan speed buttons with speed bars"],
+  ["thermostrip-zones", Zones, "Thermostrip zones", "Zone switches as buttons"],
+];
+for (const [tag, cls, name, description] of TYPES) {
+  if (!customElements.get(tag)) customElements.define(tag, cls);
+  if (!window.customCardFeatures.some((f) => f.type === tag)) {
+    window.customCardFeatures.push({
+      type: tag, name, description, configurable: true,
+      supported: (stateObj) => stateObj.entity_id.startsWith("climate."),
+    });
+  }
+}
+console.info(`%c THERMOSTRIP %c ${VERSION} `, "color:#fff;background:#2b9af9;font-weight:600", "color:#2b9af9");
