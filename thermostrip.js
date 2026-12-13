@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.1.1";
+const VERSION = "1.1.2";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -100,7 +100,7 @@ const sizeOf = (cfg) => SIZES[cfg.size] || SIZES.medium;
 
 class Slider extends FeatureBase {
   static defaults = { min: 18, max: 28, size: "medium", show_current: true,
-    show_progress: true, flow: true, show_scale: true, show_buttons: true, animate: true, readout: "both", hide_header: false, show_action: true, bar_strength: "auto" };
+    show_progress: true, flow: true, show_scale: true, show_buttons: true, animate: true, readout: "both", hide_header: false, show_action: true, bar_strength: "auto", show_reached: true };
   static getStubConfig() { return { type: "custom:thermostrip-slider", min: 18, max: 28 }; }
   static schema() {
     return [
@@ -124,6 +124,7 @@ class Slider extends FeatureBase {
       { name: "flow", selector: { boolean: {} } },
       { name: "show_buttons", selector: { boolean: {} } },
       { name: "show_scale", selector: { boolean: {} } },
+      { name: "show_reached", selector: { boolean: {} } },
       { name: "animate", selector: { boolean: {} } },
     ];
   }
@@ -412,7 +413,11 @@ class Slider extends FeatureBase {
     tl.style.display = readout !== "both" && hasTarget ? "" : "none";
     tl.querySelector(".tv").textContent = hasTarget ? fmt(target) : "";
     // Reached: the unit has gone idle at its target, so everything rests and a tick shows.
-    for (const d of this.shadowRoot.querySelectorAll(".done")) d.classList.toggle("show", idle);
+    // Only when the unit is idle and the room really is near the target; units report idle between cycles too.
+    const curNow = Number(s.attributes.current_temperature);
+    const near = !Number.isFinite(curNow) || !hasTarget || Math.abs(curNow - target) <= 1;
+    const reached = c.show_reached !== false && idle && near;
+    for (const d of this.shadowRoot.querySelectorAll(".done")) d.classList.toggle("show", reached);
     tl.style.left = tp < 60 ? `calc(${tp}% + 10px)` : "auto";
     tl.style.right = tp < 60 ? "auto" : `calc(${100 - tp}% + 10px)`;
 
@@ -885,7 +890,7 @@ Header.prototype._tileHeader = Slider.prototype._tileHeader;
 const LABELS = {
   min: "Scale start", max: "Scale end", 
   show_scale: "Show scale and ticks", size: "Text size", show_readout: "Show big target and room temperature", readout: "Readout above the bar", show_buttons: "Show − and + buttons", hide_header: "Hide the tile's icon and name", title: "Title beside the readout", bar_strength: "Bar colour strength", show_action: "Show what the unit is doing (Cooling, Idle…)", show_current: "Mark room temperature on the bar", show_progress: "Shade the gap between room and target", flow: "Flow towards the target while running", animate: "Animate", hvac_modes: "Modes (tick and drag to order)",
-  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
+  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_reached: "Show the target reached tick", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
 };
 const FEATURES = {
   "custom:thermostrip-slider": Slider,
