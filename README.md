@@ -25,7 +25,7 @@ Colours follow the current mode: blue for cool, orange for heat, purple for auto
 ### HACS
 
 1. In HACS, open the menu and choose **Custom repositories**.
-2. Add `https://github.com/BeauGiles/thermostrip` with the type **Dashboard**.
+2. Add `https://github.com/BeauGiles/ha-thermostrip` with the type **Dashboard**.
 3. Install **Thermostrip** and refresh your browser.
 
 ### Manual

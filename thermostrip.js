@@ -1,5 +1,5 @@
 // Thermostrip: flat climate controls for Home Assistant tile cards.
-// https://github.com/BeauGiles/thermostrip
+// https://github.com/BeauGiles/ha-thermostrip
 //   custom:thermostrip-header  title and room temperature, with an optional status in the middle
 //   custom:thermostrip-slider  target temperature on a flat scale, with − and + buttons
 //   custom:thermostrip-status  "Cooling to 24° · Med fan"
@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
