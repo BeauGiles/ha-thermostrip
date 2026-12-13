@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -654,6 +654,9 @@ class FanSpeeds extends ButtonRowFeature {
       { name: "show_labels", selector: { boolean: {} } },
       { name: "animate", selector: { boolean: {} } },
       { name: "pair_auto", selector: { boolean: {} } },
+      { name: "speed_default", selector: { select: { mode: "dropdown", options: [
+        { value: "auto", label: "Speeds use their Auto version (hold for fixed)" },
+        { value: "fixed", label: "Fixed speeds (hold for the Auto version)" }] } } },
       ButtonRowFeature.renameField(modes, (m) => (FAN_META[String(m).toLowerCase()] || [0, m])[1]),
     ];
   }
@@ -677,40 +680,31 @@ class FanSpeeds extends ButtonRowFeature {
     const pick = this._config.fan_modes;
     const list = pick && pick.length ? pick.filter((m) => all.includes(m)) : all;
     const p = this._pairs(s);
-    if (!p) return list;
-    const speeds = list.filter((m) => !p.paired.has(m) && m !== p.plain);
-    return [...speeds, "__auto"];
+    return p ? list.filter((m) => !p.paired.has(m)) : list;
   }
-  _state(s) {
-    const p = this._pairs(s), m = s.attributes.fan_mode;
-    if (!p) return null;
-    const base = Object.keys(p.pairs).find((k) => p.pairs[k] === m);
-    if (base) return { speed: base, auto: true, p };
-    if (m === p.plain) return { speed: null, auto: true, p };
-    return { speed: m, auto: false, p };
-  }
+  // Which button a mode belongs to: "High/Auto" lights High (with a small A).
+  _base(m, p) { return Object.keys(p.pairs).find((k) => p.pairs[k] === m) || m; }
   _isOn(o, current) {
-    const st = this._entity && this._state(this._entity);
-    if (!st) return o === current;
-    return o === "__auto" ? st.auto : o === st.speed;
+    const p = this._entity && this._pairs(this._entity);
+    return p ? o === this._base(current, p) : o === current;
   }
-  _badge(o) {
-    const st = this._entity && this._state(this._entity);
-    return !!st && st.auto && o === st.speed;
+  _badge(o, current) {
+    const p = this._entity && this._pairs(this._entity);
+    return !!p && p.paired.has(current) && o === this._base(current, p);
   }
-  _text(o) {
-    if (o === "__auto") return (this._config.labels || {}).Auto || "Auto";
-    return super._text(o);
+  // Speeds use their Auto variant by default (speed_default: fixed swaps that); hold for the other one.
+  _variant(o, hold) {
+    const p = this._pairs(this._entity);
+    if (!p || !p.pairs[o]) return o;
+    const auto = (this._config.speed_default || "auto") === "auto";
+    return auto !== !!hold ? p.pairs[o] : o;
   }
-  // Hold Auto for full Auto, where the unit has both full Auto and speed/Auto modes.
   _hold(o) {
-    const st = o === "__auto" && this._entity && this._state(this._entity);
-    if (!st || !st.p.plain) return this._set(o);  // no full Auto to offer: a hold is just a tap
     if (navigator.vibrate) navigator.vibrate(15);
-    this._hass.callService("climate", "set_fan_mode", { entity_id: this._entity.entity_id, fan_mode: st.p.plain });
+    this._send(this._variant(o, true));
   }
   _current(s) { return s.attributes.fan_mode; }
-  _meta(m) { return FAN_META[String(m === "__auto" ? "auto" : m).toLowerCase()] || ["mdi:fan", m, 1.5, undefined]; }
+  _meta(m) { return FAN_META[String(m).toLowerCase()] || ["mdi:fan", m, 1.5, undefined]; }
   // Fan buttons follow the running mode's colour, so the card reads as one.
   _color(_m, s) { return MODE_COLOR[s.state] || "var(--primary-color)"; }
   // The selected fan spins at its speed while the unit is working; it rests once idle.
@@ -718,22 +712,9 @@ class FanSpeeds extends ButtonRowFeature {
     const a = s.attributes.hvac_action;
     return s.state !== "off" && (s.state === "fan_only" || (a && !["idle", "off"].includes(a))) ? "spin" : "";
   }
-  _set(m) {
-    const st = this._state(this._entity);
-    if (st) {
-      const { pairs, plain } = st.p;
-      if (m === "__auto") {
-        if (!st.auto) m = (st.speed && pairs[st.speed]) || plain;
-        else if (st.speed) m = st.speed;
-        else {
-          // Full Auto: switching Auto off lands on the middle speed.
-          const speeds = this._options(this._entity).filter((o) => o !== "__auto");
-          m = speeds[Math.floor((speeds.length - 1) / 2)];
-        }
-        if (!m) return;
-      } else if (st.auto && pairs[m]) m = pairs[m];
-    }
-    if (m === this._entity.attributes.fan_mode) return;
+  _set(o) { this._send(this._variant(o, false)); }
+  _send(m) {
+    if (!m || m === this._entity.attributes.fan_mode) return;
     this._hass.callService("climate", "set_fan_mode", { entity_id: this._entity.entity_id, fan_mode: m });
   }
 }
@@ -967,7 +948,7 @@ Header.prototype._tileHeader = Slider.prototype._tileHeader;
 const LABELS = {
   min: "Scale start", max: "Scale end", 
   show_scale: "Show scale and ticks", size: "Text size", show_readout: "Show big target and room temperature", readout: "Readout above the bar", show_buttons: "Show − and + buttons", hide_header: "Hide the tile's icon and name", title: "Title beside the readout", bar_strength: "Bar colour strength", show_action: "Show what the unit is doing (Cooling, Idle…)", show_current: "Mark room temperature on the bar", show_progress: "Shade the gap between room and target", flow: "Flow towards the target while running", animate: "Animate", hvac_modes: "Modes (tick and drag to order)",
-  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_reached: "Show the target reached tick", pair_auto: "Combine Low/Auto-style modes into speeds plus an Auto switch", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
+  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_reached: "Show the target reached tick", pair_auto: "Combine Low/Auto-style modes with their speed",  speed_default: "Tapping a speed", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
 };
 const FEATURES = {
   "custom:thermostrip-slider": Slider,
