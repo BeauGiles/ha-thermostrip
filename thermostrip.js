@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.1.2";
+const VERSION = "1.1.3";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -415,8 +415,8 @@ class Slider extends FeatureBase {
     // Reached: the unit has gone idle at its target, so everything rests and a tick shows.
     // Only when the unit is idle and the room really is near the target; units report idle between cycles too.
     const curNow = Number(s.attributes.current_temperature);
-    const near = !Number.isFinite(curNow) || !hasTarget || Math.abs(curNow - target) <= 1;
-    const reached = c.show_reached !== false && idle && near;
+    const nearTarget = !Number.isFinite(curNow) || !hasTarget || Math.abs(curNow - target) <= 1;
+    const reached = c.show_reached !== false && idle && nearTarget;
     for (const d of this.shadowRoot.querySelectorAll(".done")) d.classList.toggle("show", reached);
     tl.style.left = tp < 60 ? `calc(${tp}% + 10px)` : "auto";
     tl.style.right = tp < 60 ? "auto" : `calc(${100 - tp}% + 10px)`;
