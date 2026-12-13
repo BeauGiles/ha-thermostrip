@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -155,7 +155,7 @@ class Slider extends FeatureBase {
         .sub ha-icon { --mdc-icon-size: calc(var(--sub) + 3px); display: flex; }
         .anim .sub ha-icon.going { animation: drip 1.6s ease-in-out infinite; }
         .track { display: flex; gap: 6px; height: var(--bar); }
-        .nudge { flex: none; width: var(--bar); border: 0; border-radius: var(--feature-border-radius, 12px);
+        .nudge { flex: none; width: clamp(34px, 15%, var(--bar)); border: 0; border-radius: var(--feature-border-radius, 12px);
           background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.06); color: var(--primary-text-color);
           cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0;
           transition: background 0.2s, transform 0.12s; }
@@ -473,7 +473,9 @@ class Slider extends FeatureBase {
 
 // ---------------------------------------------------------------- button rows
 const ROW_CSS = `${BASE_CSS}
-  .row { display: flex; gap: 6px; height: 100%; }
+  .row { display: flex; gap: 6px; height: 100%; container-type: inline-size; }
+  /* Narrow cards: speed buttons drop their text and keep the fan, bars, moon or A. */
+  @container (max-width: 460px) { .stack button.lv > span:not(.lvl) { display: none; } .stack button.lv { gap: 3px; } }
   button { position: relative; flex: 1 1 0; min-width: 0; border: 0; margin: 0; padding: 0; cursor: pointer;
     border-radius: var(--feature-border-radius, 12px);
     background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.06);
@@ -558,6 +560,7 @@ class ButtonRowFeature extends FeatureBase {
         const icon = this._meta(o)[0], label = this._text(o);
         const b = document.createElement("button");
         b.dataset.value = o;
+        if (this._meta(o)[3] !== undefined) b.classList.add("lv");
         b.title = label;
         b.innerHTML = `<ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${label}</span>` : ""}${levelHtml(this._meta(o)[3], this._meta(o)[4])}`;
         b.addEventListener("click", () => this._set(o));
