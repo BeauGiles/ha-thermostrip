@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1103,29 +1103,89 @@ const heatColour = (t) => {
   }
 };
 
+const HUM_STOPS = [[0, [232, 177, 12]], [0.35, [31, 191, 166]], [0.65, [31, 191, 166]], [1, [43, 154, 249]]];
+const stopColour = (stops, t) => {
+  t = Math.max(0, Math.min(1, t));
+  for (let i = 1; i < stops.length; i++) {
+    const [p1, c1] = stops[i], [p0, c0] = stops[i - 1];
+    if (t <= p1) {
+      const f = p1 === p0 ? 0 : (t - p0) / (p1 - p0);
+      return `rgb(${c0.map((v, k) => Math.round(v + (c1[k] - v) * f)).join(",")})`;
+    }
+  }
+};
+const AC_GLYPH = { cool: "❄︎", heat: "♨︎", dry: "\u{1F4A7}︎", fan_only: "✸︎" };
+const ago = (ms) => {
+  const m = Math.round(ms / 60000);
+  return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
+};
+
 class ThermostripFloorplan extends HTMLElement {
   setConfig(config) {
     if (!Array.isArray(config?.levels)) throw new Error("Add levels, each with rooms");
-    this._config = { min: 18, max: 34, ...config };
+    this._config = { min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120, trend_minutes: 30, trend_threshold: 0.3, ...config };
+    this._mode = this._mode || "temp";
     this._built = false;
+    this._trend = {};
+    this._histAt = 0;
     this._render();
   }
-  set hass(h) { this._hass = h; this._render(); }
+  set hass(h) { this._hass = h; this._render(); this._history(); }
+  connectedCallback() { this._tick = setInterval(() => this._render(), 60000); }
+  disconnectedCallback() { clearInterval(this._tick); }
   getCardSize() { return 6; }
   getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6 }; }
+  _rooms() { return this._config.levels.flatMap((l) => l.rooms || []); }
   _read(entity) {
     for (const id of [].concat(entity || [])) {
       const st = this._hass.states[id];
       const v = Number(st?.state);
-      if (st && Number.isFinite(v)) return { id, v };
+      if (st && Number.isFinite(v)) return { id, v, st };
     }
     return { id: [].concat(entity || [])[0], v: NaN };
   }
-  _fmt(v) { return `${Number.isInteger(v) ? v : v.toFixed(1)}°`; }
+  _fmt(v, unit = "°") { return `${Number.isInteger(v) ? v : v.toFixed(1)}${unit}`; }
+  // Change over the last trend_minutes, from the recorder, refreshed every 5 minutes.
+  async _history() {
+    const c = this._config, h = this._hass;
+    if (!c || !h?.callWS || c.show_trend === false || Date.now() - this._histAt < 300000) return;
+    this._histAt = Date.now();
+    const ids = [...new Set(this._rooms().flatMap((r) => [].concat(r.entity || [], r.humidity || [])))];
+    if (!ids.length) return;
+    try {
+      const res = await h.callWS({ type: "history/history_during_period", entity_ids: ids, minimal_response: true,
+        no_attributes: true, start_time: new Date(Date.now() - c.trend_minutes * 60000).toISOString() });
+      const t = {};
+      for (const [id, list] of Object.entries(res || {})) {
+        const first = (list || []).map((x) => Number(x.s)).find(Number.isFinite);
+        if (first !== undefined) t[id] = first;
+      }
+      this._trend = t;
+      this._render();
+    } catch (e) { /* history unavailable: no arrows */ }
+  }
+  _arrow(id, v) {
+    const from = this._trend[id];
+    if (this._config.show_trend === false || from === undefined || !Number.isFinite(v)) return "";
+    const d = v - from;
+    return Math.abs(d) < this._config.trend_threshold ? "" : d > 0 ? " ↑" : " ↓";
+  }
+  _ac(room) {
+    for (const item of [].concat(room.climate || [])) {
+      const e = typeof item === "string" ? { entity: item } : item;
+      const st = this._hass.states[e.entity];
+      if (!st || st.state === "off") continue;
+      if (e.zone && this._hass.states[e.zone]?.state !== "on") continue;
+      const mode = (ACTION[st.attributes.hvac_action] || [])[1];
+      if (mode) return mode;
+    }
+    return null;
+  }
   _render() {
     const c = this._config, h = this._hass;
     if (!c || !h) return;
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    const hasHum = this._rooms().some((r) => r.humidity);
     if (!this._built) {
       this._built = true;
       const levels = c.levels.map((lv, li) => {
@@ -1139,62 +1199,87 @@ class ThermostripFloorplan extends HTMLElement {
           return `<g class="room" data-l="${li}" data-r="${ri}">
             <rect x="${x}" y="${y}" width="${w}" height="${hh}" rx="6"/>
             <text class="nm" x="${x + w / 2}" y="${y + hh / 2 - (small ? 8 : 12)}" style="font-size:${small ? 13 : 16}px">${r.name}</text>
-            <text class="tv" x="${x + w / 2}" y="${y + hh / 2 + (small ? 12 : 18)}" style="font-size:${small ? 17 : 24}px"></text></g>`;
+            <text class="tv" x="${x + w / 2}" y="${y + hh / 2 + (small ? 12 : 18)}" style="font-size:${small ? 17 : 24}px"></text>
+            <text class="age" x="${x + w / 2}" y="${y + hh / 2 + (small ? 30 : 42)}" style="font-size:12px"></text>
+            <text class="ac" x="${x + w - 16}" y="${y + 18}" style="font-size:22px"></text></g>`;
         }).join("");
         return `<div class="lvl" style="flex:${x1 - x0} 1 0"><div class="ln">${lv.name || ""}</div>
           <svg viewBox="${x0 - pad} ${y0 - pad} ${x1 - x0 + pad * 2} ${y1 - y0 + pad * 2}">${rooms}</svg></div>`;
       }).join("");
       this.shadowRoot.innerHTML = `<style>
         ha-card { padding: 14px 14px 12px; }
-        .top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 0 2px 10px; }
+        .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 2px 10px; }
         .title { font-size: 20px; font-weight: 500; }
+        .right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
         .sum { color: var(--secondary-text-color); font-size: 14px; }
         .sum b { color: var(--primary-text-color); font-weight: 600; }
+        .seg { display: flex; border-radius: 8px; overflow: hidden; background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.07); }
+        .seg button { border: 0; background: none; font: inherit; font-size: 13px; padding: 5px 10px; color: var(--secondary-text-color); cursor: pointer; }
+        .seg button.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
         .plans { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-start; }
         .lvl { min-width: 0; }
-        .ln { font-size: 13px; color: var(--secondary-text-color); margin: 0 0 4px 2px; text-transform: none; }
+        .ln { font-size: 13px; color: var(--secondary-text-color); margin: 0 0 4px 2px; }
         svg { width: 100%; height: auto; display: block; overflow: visible; }
         .room { cursor: pointer; }
         .room rect { fill: rgba(var(--rgb-primary-text-color, 128,128,128), 0.06); stroke: var(--card-background-color, #fff); stroke-width: 3; transition: fill 0.6s; }
-        .room.na rect { fill: rgba(var(--rgb-primary-text-color, 128,128,128), 0.05); }
         .room.hot rect { stroke: var(--primary-text-color); stroke-width: 3.5; }
+        .room.stale .tv { opacity: 0.4; }
         text { text-anchor: middle; dominant-baseline: middle; fill: var(--primary-text-color); pointer-events: none; }
         .nm { opacity: 0.75; }
         .tv { font-weight: 600; }
+        .age { fill: var(--secondary-text-color); }
+        .ac { font-weight: 700; }
         .room.none .nm { opacity: 0.4; }
         .scale { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--secondary-text-color); }
-        .bar { flex: 1; height: 6px; border-radius: 3px; opacity: 0.8;
-          background: linear-gradient(90deg, ${HEAT_STOPS.map(([p, col]) => `rgb(${col.join(",")}) ${p * 100}%`).join(",")}); }
-      </style><ha-card><div class="top"><div class="title">${c.title || ""}</div><div class="sum"></div></div>
+        .bar { flex: 1; height: 6px; border-radius: 3px; opacity: 0.8; }
+      </style><ha-card><div class="top"><div class="title">${c.title || ""}</div>
+        <div class="right"><div class="sum"></div>${hasHum ? `<div class="seg"><button data-m="temp">Temperature</button><button data-m="hum">Humidity</button></div>` : ""}</div></div>
         <div class="plans">${levels}</div>
-        <div class="scale"><span>${c.min}°</span><div class="bar"></div><span>${c.max}°</span></div></ha-card>`;
+        <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div></ha-card>`;
+      this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); }));
       this.shadowRoot.querySelectorAll(".room").forEach((g) => g.addEventListener("click", () => {
         const r = c.levels[g.dataset.l].rooms[g.dataset.r];
-        const id = this._read(r.entity).id;
+        const id = this._read(this._mode === "hum" ? r.humidity : r.entity).id;
         if (id) this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
       }));
     }
-    let hot = null;
-    const groups = [...this.shadowRoot.querySelectorAll(".room")];
-    for (const g of groups) {
+    const hum = this._mode === "hum" && hasHum;
+    const lo = hum ? c.humidity_min : c.min, hi = hum ? c.humidity_max : c.max, stops = hum ? HUM_STOPS : HEAT_STOPS;
+    const unit = hum ? "%" : "°";
+    this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.m === (hum ? "hum" : "temp")));
+    this.shadowRoot.querySelector(".lo").textContent = `${lo}${unit}`;
+    this.shadowRoot.querySelector(".hi").textContent = `${hi}${unit}`;
+    this.shadowRoot.querySelector(".bar").style.background =
+      `linear-gradient(90deg, ${stops.map(([p, col]) => `rgb(${col.join(",")}) ${p * 100}%`).join(",")})`;
+    let top = null;
+    for (const g of this.shadowRoot.querySelectorAll(".room")) {
       const r = c.levels[g.dataset.l].rooms[g.dataset.r];
-      const { v } = this._read(r.entity);
-      g.classList.toggle("none", !r.entity);
-      g.classList.toggle("na", !!r.entity && !Number.isFinite(v));
-      g.querySelector(".tv").textContent = !r.entity ? "" : Number.isFinite(v) ? this._fmt(v) : "–";
+      const src = hum ? r.humidity : r.entity;
+      const { id, v, st } = this._read(src);
+      const age = st ? Date.now() - new Date(st.last_updated).getTime() : 0;
+      const stale = Number.isFinite(v) && c.stale_minutes && age > c.stale_minutes * 60000;
+      g.classList.toggle("none", !src);
+      g.classList.toggle("stale", !!stale);
+      g.querySelector(".tv").textContent = !src ? "" : Number.isFinite(v) ? this._fmt(v, unit) + this._arrow(id, v) : "–";
+      g.querySelector(".age").textContent = stale ? ago(age) : "";
+      const ac = c.show_ac === false ? null : this._ac(r);
+      const acEl = g.querySelector(".ac");
+      acEl.textContent = ac ? AC_GLYPH[ac] || "" : "";
+      acEl.style.fill = ac ? MODE_COLOR[ac] || "" : "";
       const rect = g.querySelector("rect");
-      if (Number.isFinite(v)) {
-        rect.style.fill = `color-mix(in srgb, ${heatColour((v - c.min) / (c.max - c.min))} ${c.strength ?? 55}%, transparent)`;
-        if (r.hottest !== false && (!hot || v > hot.v)) hot = { v, name: r.name, g };
+      if (Number.isFinite(v) && !stale) {
+        rect.style.fill = `color-mix(in srgb, ${stopColour(stops, (v - lo) / (hi - lo))} ${c.strength ?? 55}%, transparent)`;
+        if (r.hottest !== false && (!top || v > top.v)) top = { v, name: r.name, g };
       } else rect.style.fill = "";
       g.classList.remove("hot");
     }
-    if (hot) hot.g.classList.add("hot");
+    if (top) top.g.classList.add("hot");
     const parts = [];
-    if (hot) parts.push(`Hottest <b>${hot.name} ${this._fmt(hot.v)}</b>`);
-    if (c.outside) {
-      const o = this._read(c.outside);
-      if (Number.isFinite(o.v)) parts.push(`Outside <b>${this._fmt(o.v)}</b>`);
+    if (top) parts.push(`${hum ? "Most humid" : "Hottest"} <b>${top.name} ${this._fmt(top.v, unit)}</b>`);
+    const out = hum ? c.outside_humidity : c.outside;
+    if (out) {
+      const o = this._read(out);
+      if (Number.isFinite(o.v)) parts.push(`Outside <b>${this._fmt(o.v, unit)}</b>`);
     }
     this.shadowRoot.querySelector(".sum").innerHTML = parts.join(" &nbsp;·&nbsp; ");
   }

@@ -201,3 +201,15 @@ levels:
         entity: [sensor.media_temperature, sensor.ac_inlet_temperature]  # first one that has a reading
         rect: [695, 450, 165, 165]
 ```
+
+More floor plan options:
+
+| Option | Default | What it does |
+|---|---|---|
+| room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
+| room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |
+| `outside_humidity` | | Outside humidity for the humidity view |
+| `humidity_min`, `humidity_max` | `20`, `70` | Humidity colour scale |
+| `show_trend` | `true` | ↑ or ↓ when a reading has moved `trend_threshold` (0.3) over `trend_minutes` (30) |
+| `stale_minutes` | `120` | Fade a reading that hasn't updated for this long, and show its age |
+| `show_ac` | `true` | AC markers |
