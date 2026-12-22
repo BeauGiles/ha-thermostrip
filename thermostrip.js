@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.6.1";
+const VERSION = "1.7.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1198,7 +1198,49 @@ const ago = (ms) => {
   return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 };
 
+// Floor plan text: how much bigger than the standard size each text_size is.
+const PLAN_TEXT = { medium: 1, large: 1.6, extra_large: 2.2 };
+// Text sizes and positions for one room. Bigger text grows only as far as the room allows,
+// and a name with several words can take two lines when that lets it be larger.
+const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const planText = (r, scale) => {
+  const [x, y, w, h] = r.rect;
+  const cx = x + w / 2, cy = y + h / 2, name = String(r.name || "");
+  const small = Math.min(w, h) < 90;
+  const nm0 = small ? 13 : 16, tv0 = small ? 17 : 24;
+  const line = (cls, at, size, text = "") => `<text class="${cls}" x="${cx}" y="${at}" style="font-size:${size}px">${esc(text)}</text>`;
+  if (scale === 1)
+    return line("nm", cy - (small ? 8 : 12), nm0, name) + line("tv", cy + (small ? 12 : 18), tv0)
+      + line("age", cy + (small ? 30 : 42), 12)
+      + `<text class="ac" x="${x + w - 16}" y="${y + 18}" style="font-size:22px"></text>`;
+  const fit = (lines) => Math.min(nm0 * scale, (w * 0.9) / (Math.max(1, ...lines.map((l) => l.length)) * 0.56));
+  let lines = [name];
+  const words = name.split(" ");
+  for (let i = 1; i < words.length; i++) {
+    const two = [words.slice(0, i).join(" "), words.slice(i).join(" ")];
+    if (fit(two) > fit(lines) * 1.1) lines = two;
+  }
+  const reads = r.entity || r.humidity;
+  // Room for "26.5° ↑", so the size doesn't jump when an arrow appears.
+  let nm = fit(lines), tv = reads ? Math.min(tv0 * scale, (w * 0.9) / 4) : 0;
+  const tall = nm * 1.15 * lines.length + tv * 1.2;
+  const k = Math.min(1, (h * 0.75) / tall);
+  nm *= k; tv *= k;
+  const age = Math.max(12, nm * 0.7), ac = Math.min(22 * Math.min(scale, 1.3), Math.min(w, h) * 0.24);
+  // Centred, but clear of the AC marker in the corner when there is one.
+  const top = Math.max(cy - (tall * k) / 2, r.climate ? Math.min(y + ac * 1.3, y + h - tall * k - 4) : y);
+  return lines.map((l, i) => line("nm", top + nm * 1.15 * (i + 0.5), nm, l)).join("")
+    + line("tv", top + nm * 1.15 * lines.length + tv * 0.6, tv)
+    + line("age", Math.min(top + tall * k + age * 0.6, y + h - age * 0.6), age)
+    + `<text class="ac" x="${x + w - ac * 0.7}" y="${y + ac * 0.8}" style="font-size:${ac}px"></text>`;
+};
+
 class ThermostripFloorplan extends HTMLElement {
+  static getConfigElement() { return document.createElement("thermostrip-floorplan-editor"); }
+  static getStubConfig() {
+    return { title: "House temperatures", levels: [{ name: "Downstairs", rooms: [
+      { name: "Living", rect: [0, 0, 200, 150] }, { name: "Kitchen", rect: [200, 0, 150, 150] }] }] };
+  }
   setConfig(config) {
     if (!Array.isArray(config?.levels)) throw new Error("Add levels, each with rooms");
     this._config = { min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120, trend_minutes: 30, trend_threshold: 0.3, ...config };
@@ -1268,20 +1310,17 @@ class ThermostripFloorplan extends HTMLElement {
       this._built = true;
       const levels = c.levels.map((lv, li) => {
         const rs = lv.rooms || [];
+        if (!rs.length) return "";
         const x0 = Math.min(...rs.map((r) => r.rect[0])), y0 = Math.min(...rs.map((r) => r.rect[1]));
         const x1 = Math.max(...rs.map((r) => r.rect[0] + r.rect[2])), y1 = Math.max(...rs.map((r) => r.rect[1] + r.rect[3]));
         const pad = 4;
         const rooms = rs.map((r, ri) => {
           const [x, y, w, hh] = r.rect;
-          const small = Math.min(w, hh) < 90;
           return `<g class="room" data-l="${li}" data-r="${ri}">
             <rect x="${x}" y="${y}" width="${w}" height="${hh}" rx="6"/>
-            <text class="nm" x="${x + w / 2}" y="${y + hh / 2 - (small ? 8 : 12)}" style="font-size:${small ? 13 : 16}px">${r.name}</text>
-            <text class="tv" x="${x + w / 2}" y="${y + hh / 2 + (small ? 12 : 18)}" style="font-size:${small ? 17 : 24}px"></text>
-            <text class="age" x="${x + w / 2}" y="${y + hh / 2 + (small ? 30 : 42)}" style="font-size:12px"></text>
-            <text class="ac" x="${x + w - 16}" y="${y + 18}" style="font-size:22px"></text></g>`;
+            ${planText(r, PLAN_TEXT[c.text_size] || 1)}</g>`;
         }).join("");
-        return `<div class="lvl" style="flex:${x1 - x0} 1 0"><div class="ln">${lv.name || ""}</div>
+        return `<div class="lvl" style="flex:${x1 - x0} 1 0"><div class="ln">${esc(lv.name)}</div>
           <svg viewBox="${x0 - pad} ${y0 - pad} ${x1 - x0 + pad * 2} ${y1 - y0 + pad * 2}">${rooms}</svg></div>`;
       }).join("");
       this.shadowRoot.innerHTML = `<style>
@@ -1310,7 +1349,7 @@ class ThermostripFloorplan extends HTMLElement {
         .room.none .nm { opacity: 0.4; }
         .scale { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--secondary-text-color); }
         .bar { flex: 1; height: 6px; border-radius: 3px; opacity: 0.8; }
-      </style><ha-card><div class="top"><div class="title">${c.title || ""}</div>
+      </style><ha-card><div class="top"><div class="title">${esc(c.title)}</div>
         <div class="right"><div class="sum"></div>${hasHum ? `<div class="seg"><button data-m="temp">Temperature</button><button data-m="hum">Humidity</button></div>` : ""}</div></div>
         <div class="plans">${levels}</div>
         <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div></ha-card>`;
@@ -1365,7 +1404,7 @@ class ThermostripFloorplan extends HTMLElement {
     }
     if (top) top.g.classList.add("hot");
     const parts = [];
-    if (top) parts.push(`${hum ? "Most humid" : "Hottest"} <b>${top.name} ${this._fmt(top.v, unit)}</b>`);
+    if (top) parts.push(`${hum ? "Most humid" : "Hottest"} <b>${esc(top.name)} ${this._fmt(top.v, unit)}</b>`);
     const out = hum ? c.outside_humidity : c.outside;
     if (out) {
       const o = this._read(out);
@@ -1374,6 +1413,240 @@ class ThermostripFloorplan extends HTMLElement {
     this.shadowRoot.querySelector(".sum").innerHTML = parts.join(" &nbsp;·&nbsp; ");
   }
 }
+// ---------------------------------------------------------------- floor plan editor
+const PLAN_DEFAULTS = { text_size: "medium", min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120,
+  trend_minutes: 30, trend_threshold: 0.3, show_trend: true, show_ac: true, tap: "climate", strength: 55 };
+const PLAN_LABELS = {
+  title: "Title", text_size: "Text size", min: "Coldest colour at", max: "Hottest colour at",
+  outside: "Outside temperature", outside_humidity: "Outside humidity",
+  humidity_min: "Driest colour at", humidity_max: "Most humid colour at", strength: "Colour strength",
+  show_ac: "Show where the AC is running", show_trend: "Show rising and falling arrows",
+  trend_minutes: "Arrow compares with this long ago", trend_threshold: "Smallest change that shows an arrow",
+  stale_minutes: "Fade a reading after this long without an update", tap: "Tapping a room opens",
+  name: "Name", entity: "Temperature (the first one with a reading is used)", humidity: "Humidity",
+  hottest: "Can be marked as the hottest room", x: "Left", y: "Top", w: "Width", h: "Height",
+};
+const box = (extra) => ({ number: { mode: "box", step: 1, ...extra } });
+const sensorPick = (device_class, multiple) => ({ entity: { multiple, filter: [{ domain: "sensor", device_class }] } });
+const PLAN_SCHEMA = [
+  { name: "title", selector: { text: {} } },
+  { name: "text_size", selector: { select: { mode: "dropdown", options: [
+    { value: "medium", label: "Standard" }, { value: "large", label: "Large" }, { value: "extra_large", label: "Extra large" }] } } },
+  { name: "outside", selector: sensorPick("temperature", false) },
+  { name: "outside_humidity", selector: sensorPick("humidity", false) },
+  { type: "expandable", name: "", flatten: true, title: "Colours, arrows and tapping", schema: [
+    { type: "grid", name: "", schema: [
+      { name: "min", selector: box({ unit_of_measurement: "°" }) }, { name: "max", selector: box({ unit_of_measurement: "°" }) },
+      { name: "humidity_min", selector: box({ min: 0, max: 100, unit_of_measurement: "%" }) },
+      { name: "humidity_max", selector: box({ min: 0, max: 100, unit_of_measurement: "%" }) },
+    ] },
+    { name: "strength", selector: { number: { mode: "slider", min: 10, max: 100, step: 5, unit_of_measurement: "%" } } },
+    { name: "show_ac", selector: { boolean: {} } },
+    { name: "show_trend", selector: { boolean: {} } },
+    { type: "grid", name: "", schema: [
+      { name: "trend_minutes", selector: box({ min: 5, unit_of_measurement: "min" }) },
+      { name: "trend_threshold", selector: box({ min: 0.1, step: 0.1, unit_of_measurement: "°" }) },
+    ] },
+    { name: "stale_minutes", selector: box({ min: 0, unit_of_measurement: "min" }) },
+    { name: "tap", selector: { select: { mode: "dropdown", options: [
+      { value: "climate", label: "Its AC (hold for the sensor)" }, { value: "sensor", label: "Its sensor" }] } } },
+  ] },
+];
+const roomSchema = (acs) => [
+  { name: "name", selector: { text: {} } },
+  { name: "entity", selector: sensorPick("temperature", true) },
+  { name: "humidity", selector: sensorPick("humidity", true) },
+  // One row per AC, and an empty one for adding another.
+  ...Array.from({ length: acs + 1 }, (_, i) => ({ type: "grid", name: "", schema: [
+    { name: `ac_${i}`, hint: i ? "Another AC" : "AC", selector: { entity: { filter: [{ domain: "climate" }] } } },
+    { name: `zone_${i}`, hint: "Only while this zone is on", selector: { entity: { filter: [{ domain: ["switch", "input_boolean", "binary_sensor"] }] } } },
+  ] })),
+  { type: "grid", name: "", schema: [
+    { name: "x", selector: box() }, { name: "y", selector: box() },
+    { name: "w", selector: box({ min: 1 }) }, { name: "h", selector: box({ min: 1 }) },
+  ] },
+  { name: "hottest", selector: { boolean: {} } },
+];
+const roomToForm = (r) => {
+  const d = { name: r.name || "", entity: [].concat(r.entity || []), humidity: [].concat(r.humidity || []), hottest: r.hottest !== false };
+  [d.x, d.y, d.w, d.h] = r.rect || [0, 0, 150, 150];
+  [].concat(r.climate || []).forEach((e, i) => {
+    d[`ac_${i}`] = typeof e === "string" ? e : e.entity;
+    if (e.zone) d[`zone_${i}`] = e.zone;
+  });
+  return d;
+};
+// Back to the card's config. Anything the form doesn't know about is kept.
+const formToRoom = (d, old) => {
+  const r = { ...old, name: d.name || "" };
+  for (const k of ["entity", "humidity"]) {
+    const list = [].concat(d[k] || []).filter(Boolean);
+    if (list.length) r[k] = list.length === 1 ? list[0] : list; else delete r[k];
+  }
+  const was = [].concat(old.climate || []), acs = [];
+  for (let i = 0; i <= was.length; i++) {
+    const entity = d[`ac_${i}`], zone = d[`zone_${i}`];
+    if (!entity) continue;
+    const { zone: _z, ...rest } = typeof was[i] === "object" ? was[i] : {};
+    acs.push(zone ? { ...rest, entity, zone } : Object.keys(rest).length ? { ...rest, entity } : entity);
+  }
+  if (acs.length) r.climate = acs; else delete r.climate;
+  // A cleared or half-typed number keeps the old one, so the plan never breaks while typing.
+  const rect = old.rect || [0, 0, 150, 150];
+  r.rect = ["x", "y", "w", "h"].map((k, i) => {
+    const v = num(d[k]);
+    return Number.isFinite(v) && (i < 2 || v >= 1) ? v : rect[i];
+  });
+  if (d.hottest === false) r.hottest = false; else delete r.hottest;
+  return r;
+};
+
+class ThermostripFloorplanEditor extends HTMLElement {
+  setConfig(config) { this._config = config; this._render(); }
+  set hass(h) { this._hass = h; this._render(); }
+  _save(config) {
+    this._config = config;
+    this._render();
+    this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
+  }
+  // Changes a copy of the levels and saves it.
+  _edit(fn) {
+    const levels = (this._config.levels || []).map((l) => ({ ...l, rooms: [...(l.rooms || [])] }));
+    fn(levels);
+    this._save({ ...this._config, levels });
+  }
+  _form(onChange) {
+    const f = document.createElement("ha-form");
+    f.computeLabel = (s) => s.hint || PLAN_LABELS[s.name] || s.name;
+    f.addEventListener("value-changed", (e) => { e.stopPropagation(); onChange(e.detail.value); });
+    return f;
+  }
+  _button(text, label, onClick, disabled) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = text;
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.disabled = !!disabled;
+    b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); onClick(); });
+    return b;
+  }
+  _build() {
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    this.shadowRoot.innerHTML = `<style>
+      .lv { margin-top: 20px; }
+      .lh { display: flex; align-items: flex-end; gap: 8px; margin-bottom: 8px; }
+      .lh ha-form { flex: 1; }
+      details { border: 1px solid var(--divider-color, rgba(128,128,128,0.3)); border-radius: 10px; margin-bottom: 8px; }
+      summary { display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 14px; cursor: pointer; list-style: none; }
+      summary::-webkit-details-marker { display: none; }
+      summary .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+      details ha-form { display: block; padding: 4px 14px 14px; }
+      button { border: 0; border-radius: 8px; padding: 8px 12px; font: inherit; font-size: 14px; cursor: pointer;
+        color: var(--primary-text-color); background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.08); }
+      button:disabled { opacity: 0.35; cursor: default; }
+    </style><div class="body"></div>`;
+    const body = this.shadowRoot.querySelector(".body");
+    const levels = this._config.levels || [];
+    this._general = this._form((v) => {
+      const config = { ...this._config };
+      for (const [k, val] of Object.entries(v)) {
+        if (k === "levels" || k === "type") continue;
+        if (val === undefined || val === null || val === "") delete config[k];
+        // Leave settings that are still at their default out of the YAML.
+        else if (k in config || val !== PLAN_DEFAULTS[k]) config[k] = val;
+      }
+      for (const k of ["title", "outside", "outside_humidity"]) if (!(k in v)) delete config[k];
+      this._save(config);
+    });
+    body.appendChild(this._general);
+    this._levelForms = [];
+    this._roomEls = [];
+    levels.forEach((lv, li) => {
+      const wrap = document.createElement("div");
+      wrap.className = "lv";
+      const head = document.createElement("div");
+      head.className = "lh";
+      const lf = this._form((v) => this._edit((ls) => { ls[li].name = v.name || ""; }));
+      this._levelForms.push(lf);
+      head.append(lf, this._button("Remove level", `Remove ${lv.name || "level"} and its rooms`, () => {
+        if ((lv.rooms || []).length && !confirm(`Remove ${lv.name || "this level"} and its rooms?`)) return;
+        this._open = null;
+        this._edit((ls) => ls.splice(li, 1));
+      }, levels.length < 2));
+      wrap.appendChild(head);
+      const rooms = lv.rooms || [];
+      rooms.forEach((room, ri) => {
+        const d = document.createElement("details");
+        d.open = this._open === `${li}.${ri}`;
+        const sum = document.createElement("summary");
+        const nm = document.createElement("span");
+        nm.className = "nm";
+        const move = (to) => { this._open = null; this._stale = true; this._edit((ls) => ls[li].rooms.splice(to, 0, ls[li].rooms.splice(ri, 1)[0])); };
+        sum.append(nm, this._button("↑", "Move up", () => move(ri - 1), !ri),
+          this._button("↓", "Move down", () => move(ri + 1), ri === rooms.length - 1),
+          this._button("Remove", "Remove room", () => { this._open = null; this._edit((ls) => ls[li].rooms.splice(ri, 1)); }));
+        const form = this._form((v) => this._edit((ls) => { ls[li].rooms[ri] = formToRoom(v, ls[li].rooms[ri]); }));
+        // Rooms are filled in when first opened; a big house has a lot of pickers.
+        d.addEventListener("toggle", () => {
+          if (d.open) this._open = `${li}.${ri}`;
+          else if (this._open === `${li}.${ri}`) this._open = null;
+          this._render();
+        });
+        d.append(sum, form);
+        wrap.appendChild(d);
+        this._roomEls.push({ li, ri, d, nm, form });
+      });
+      wrap.appendChild(this._button("Add room", "Add a room", () => {
+        this._open = `${li}.${rooms.length}`;
+        this._edit((ls) => {
+          // New rooms start under the others on this level.
+          const rs = ls[li].rooms.map((r) => r.rect);
+          const x = rs.length ? Math.min(...rs.map((r) => r[0])) : 0;
+          const y = rs.length ? Math.max(...rs.map((r) => r[1] + r[3])) : 0;
+          ls[li].rooms.push({ name: "New room", rect: [x, y, 150, 150] });
+        });
+      }));
+      body.appendChild(wrap);
+    });
+    const add = document.createElement("div");
+    add.className = "lv";
+    add.appendChild(this._button("Add level", "Add a level", () => {
+      this._open = null;
+      this._edit((ls) => ls.push({ name: "New level", rooms: [{ name: "New room", rect: [0, 0, 150, 150] }] }));
+    }));
+    body.appendChild(add);
+  }
+  _render() {
+    const c = this._config, h = this._hass;
+    if (!c || !h) return;
+    // Rebuild only when levels or rooms are added, removed or moved, so typing never loses focus.
+    const levels = c.levels || [];
+    const shape = JSON.stringify(levels.map((l) => (l.rooms || []).length));
+    if (this._shape !== shape || this._stale) {
+      this._shape = shape;
+      this._stale = false;
+      this._build();
+    }
+    const fill = (f, schema, data) => {
+      f.hass = h;
+      const key = JSON.stringify(schema);
+      if (f._key !== key) { f._key = key; f.schema = schema; }
+      const dk = JSON.stringify(data);
+      if (f._data !== dk) { f._data = dk; f.data = data; }
+    };
+    const { levels: _l, type: _t, ...general } = c;
+    fill(this._general, PLAN_SCHEMA, { ...PLAN_DEFAULTS, ...general });
+    this._levelForms.forEach((f, i) => fill(f, [{ name: "name", hint: "Level", selector: { text: {} } }], { name: levels[i].name || "" }));
+    for (const { li, ri, d, nm, form } of this._roomEls) {
+      const room = levels[li].rooms[ri];
+      nm.textContent = room.name || "Unnamed room";
+      if (d.open) fill(form, roomSchema([].concat(room.climate || []).length), roomToForm(room));
+    }
+  }
+}
+customElements.get("thermostrip-floorplan-editor") || customElements.define("thermostrip-floorplan-editor", ThermostripFloorplanEditor);
+
 if (!customElements.get("thermostrip-floorplan")) customElements.define("thermostrip-floorplan", ThermostripFloorplan);
 window.customCards = window.customCards || [];
 if (!window.customCards.some((x) => x.type === "thermostrip-floorplan"))

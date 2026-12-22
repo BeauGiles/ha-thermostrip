@@ -203,10 +203,13 @@ levels:
         rect: [695, 450, 165, 165]
 ```
 
+Everything can be set in the visual editor: open a room to choose its sensors, AC and position, and the preview updates as you type.
+
 More floor plan options:
 
 | Option | Default | What it does |
 |---|---|---|
+| `text_size` | `medium` | Room names and readings: `medium`, `large` or `extra_large`. Bigger text shrinks to fit small rooms, and long names wrap |
 | room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
 | room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |
 | `outside_humidity` | | Outside humidity for the humidity view |
