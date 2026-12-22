@@ -134,6 +134,7 @@ All features take `size` (`small`, `medium` or `large`), which scales text, icon
 | `flow` | `true` | Animate the gap towards the target while running |
 | `show_scale` | `true` | Ticks and end labels |
 | `show_reached` | `true` | A tick when the unit is idle and the room is within 1° of the target |
+| `hide_no_target` | `true` | Hide the bar and target in fan and dry modes, which have no target temperature |
 | `bar_strength` | `auto` | `auto` (follows light or dark theme), `soft`, `medium`, `solid` |
 | `hide_header` | `false` | Hide the tile's own icon and name |
 | `animate` | `true` | |

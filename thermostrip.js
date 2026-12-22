@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.6.0";
+const VERSION = "1.6.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -101,9 +101,16 @@ const sizeOf = (cfg) => SIZES[cfg.size] || SIZES.medium;
 const isResting = (s) => !!s && !["off", "fan_only", "unavailable"].includes(s.state)
   && ["idle", "fan"].includes(s.attributes.hvac_action);
 
+// Missing readings come through as null, and Number(null) is 0, so turn those into NaN.
+const num = (v) => (v === null || v === undefined || v === "" ? NaN : Number(v));
+// Fan and dry modes don't aim for a temperature.
+const NO_TARGET = ["fan_only", "dry"];
+// The target temperature, or NaN when there isn't one.
+const targetOf = (s) => (!s || NO_TARGET.includes(s.state) ? NaN : num(s.attributes.temperature));
+
 class Slider extends FeatureBase {
   static defaults = { min: 18, max: 28, size: "medium", show_current: true,
-    show_progress: true, flow: true, show_scale: true, show_buttons: true, animate: true, readout: "both", hide_header: false, show_action: true, bar_strength: "auto", show_reached: true };
+    show_progress: true, flow: true, show_scale: true, show_buttons: true, animate: true, readout: "both", hide_header: false, show_action: true, bar_strength: "auto", show_reached: true, hide_no_target: true };
   static getStubConfig() { return { type: "custom:thermostrip-slider", min: 18, max: 28 }; }
   static schema() {
     return [
@@ -128,6 +135,7 @@ class Slider extends FeatureBase {
       { name: "show_buttons", selector: { boolean: {} } },
       { name: "show_scale", selector: { boolean: {} } },
       { name: "show_reached", selector: { boolean: {} } },
+      { name: "hide_no_target", selector: { boolean: {} } },
       { name: "animate", selector: { boolean: {} } },
     ];
   }
@@ -256,7 +264,10 @@ class Slider extends FeatureBase {
     bar.addEventListener("pointerup", end);
     bar.addEventListener("pointercancel", end);
     const nudge = (dir) => {
-      const v = this._clamp(this._target() + dir * this._step());
+      const from = this._target();
+      // No target yet: start from the middle of the scale.
+      const v = this._clamp(Number.isFinite(from) ? from + dir * this._step()
+        : Math.round((this._config.min + this._config.max) / 2));
       this._pending = v;
       this._render();
       clearTimeout(this._kbTimer);
@@ -284,7 +295,7 @@ class Slider extends FeatureBase {
   _target() {
     if (this._drag !== undefined) return this._drag;
     if (this._pending !== undefined) return this._pending;
-    return Number(this._entity?.attributes.temperature);
+    return this._config.hide_no_target === false ? num(this._entity?.attributes.temperature) : targetOf(this._entity);
   }
   _send(v) {
     const id = this._entity?.entity_id;
@@ -365,7 +376,11 @@ class Slider extends FeatureBase {
     const readout = c.readout || (c.show_readout === false ? "off" : "both");
     const roomOnly = readout === "room";
     $(".head").style.display = readout === "off" ? "none" : "";
-    $(".tgt").style.display = roomOnly ? "none" : "";
+    // Fan and dry modes have no target, so the bar and the big target go; the room temperature readout stays.
+    const noTarget = c.hide_no_target !== false && NO_TARGET.includes(s.state);
+    $(".track").style.display = noTarget ? "none" : "";
+    this.style.display = noTarget && readout === "off" ? "none" : "";
+    $(".tgt").style.display = roomOnly || noTarget ? "none" : "";
     $(".head").classList.toggle("room", roomOnly);
     const title = (c.title || "").trim();
     $(".ttl").textContent = title;
@@ -417,7 +432,7 @@ class Slider extends FeatureBase {
     tl.querySelector(".tv").textContent = hasTarget ? fmt(target) : "";
     // Reached: the unit has gone idle at its target, so everything rests and a tick shows.
     // Only when the unit is idle and the room really is near the target; units report idle between cycles too.
-    const curNow = Number(s.attributes.current_temperature);
+    const curNow = num(s.attributes.current_temperature);
     const nearTarget = !Number.isFinite(curNow) || !hasTarget || Math.abs(curNow - target) <= 1;
     const reached = c.show_reached !== false && idle && nearTarget;
     for (const d of this.shadowRoot.querySelectorAll(".done")) d.classList.toggle("show", reached);
@@ -428,7 +443,7 @@ class Slider extends FeatureBase {
     const big = $(".big");
     big.textContent = hasTarget ? fmt(target) : "–";
     big.style.color = off ? "var(--secondary-text-color)" : "";
-    const cur = Number(s.attributes.current_temperature);
+    const cur = num(s.attributes.current_temperature);
     const hasCur = Number.isFinite(cur);
     $(".mid").textContent = hasCur ? fmt(cur) : "";
     const [actText, actMode] = ACTION[action] || [off ? "Off" : "", null];
@@ -856,11 +871,11 @@ class Header extends FeatureBase {
     }
     this.style.setProperty("--t", `${Math.round(sizeOf(c).big * 0.62)}px`);
     this.shadowRoot.querySelector(".name").textContent = (c.title || "").trim() || s.attributes.friendly_name || "";
-    const cur = Number(s.attributes.current_temperature);
+    const cur = num(s.attributes.current_temperature);
     const t = this.shadowRoot.querySelector(".temp");
     t.textContent = c.show_temp !== false && Number.isFinite(cur) ? `${Number.isInteger(cur) ? cur : cur.toFixed(1)}°` : "";
     // Temperature alert: the room temperature takes a colour once it is this far from the target.
-    const target = Number(s.attributes.temperature);
+    const target = targetOf(s);
     const off = s.state === "off" || s.state === "unavailable";
     let alert = "";
     if (c.alert && !off && Number.isFinite(cur) && Number.isFinite(target)) {
@@ -923,7 +938,7 @@ class Status extends FeatureBase {
     this.style.display = show ? "" : "none";
     if (!show) return;
     const [actText, actMode] = ACTION[action] || [off ? "Off" : (MODE_META[s.state] || [0, s.state])[1], null];
-    const t = Number(s.attributes.temperature);
+    const t = targetOf(s);
     const parts = [];
     let head = actText || "";
     if (c.show_target !== false && !off && Number.isFinite(t)) head += `${head ? " to " : ""}${Number.isInteger(t) ? t : t.toFixed(1)}°`;
@@ -948,7 +963,7 @@ Header.prototype._tileHeader = Slider.prototype._tileHeader;
 const LABELS = {
   min: "Scale start", max: "Scale end", 
   show_scale: "Show scale and ticks", size: "Text size", show_readout: "Show big target and room temperature", readout: "Readout above the bar", show_buttons: "Show − and + buttons", hide_header: "Hide the tile's icon and name", title: "Title beside the readout", bar_strength: "Bar colour strength", show_action: "Show what the unit is doing (Cooling, Idle…)", show_current: "Mark room temperature on the bar", show_progress: "Shade the gap between room and target", flow: "Flow towards the target while running", animate: "Animate", hvac_modes: "Modes (tick and drag to order)",
-  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_reached: "Show the target reached tick", pair_auto: "Combine Low/Auto-style modes with their speed",  speed_default: "Tapping a speed", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
+  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_reached: "Show the target reached tick", hide_no_target: "Hide the slider in fan and dry modes", pair_auto: "Combine Low/Auto-style modes with their speed",  speed_default: "Tapping a speed", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
 };
 const FEATURES = {
   "custom:thermostrip-slider": Slider,
@@ -1066,8 +1081,9 @@ class ThermostripCard extends HTMLElement {
     }
     for (const el of this._els) el.hass = h;
     const off = s.state === "off" || s.state === "unavailable";
+    // A part that has hidden itself (the slider in fan and dry modes) takes its row gap with it.
     for (const w of this.shadowRoot.querySelectorAll(".part"))
-      w.hidden = !!(c.collapse_when_off && off && COLLAPSIBLE.includes(w.dataset.part));
+      w.hidden = !!(c.collapse_when_off && off && COLLAPSIBLE.includes(w.dataset.part)) || w.firstElementChild.style.display === "none";
     // Mode colour: an edge or a faint tint while running, fainter while idle, none when off.
     const action = s.attributes.hvac_action;
     const running = !off && action && !["idle", "off"].includes(action);
