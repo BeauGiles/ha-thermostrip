@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.8.0";
+const VERSION = "1.9.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1050,13 +1050,19 @@ class ThermostripCard extends HTMLElement {
       this._built = key;
       this.shadowRoot.innerHTML = `<style>
         ha-card { position: relative; overflow: hidden; padding: 14px 12px 12px; transition: background 0.4s; }
+        .wide { container: strip / inline-size; }
         .body { display: flex; flex-direction: column; gap: 10px; }
+        /* Double width: modes and fan speeds share a row. */
+        @container strip (min-width: 820px) {
+          .body.pair { display: grid; grid-template-columns: 5fr 7fr; }
+          .body.pair > :not([data-part=modes], [data-part=fan]) { grid-column: 1 / -1; }
+        }
         .edge.rest { animation: rest 2.6s ease-in-out infinite; }
         @keyframes rest { 50% { opacity: 0.35; } }
         .edge { position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: transparent; transition: background 0.4s; }
         .part[hidden] { display: none; }
         .warn { padding: 8px; color: var(--error-color); }
-      </style><ha-card><div class="edge"></div><div class="body"></div></ha-card>`;
+      </style><ha-card><div class="edge"></div><div class="wide"><div class="body"></div></div></ha-card>`;
       const body = this.shadowRoot.querySelector(".body");
       this._els = [];
       for (const [name, tag] of PARTS) {
@@ -1084,6 +1090,8 @@ class ThermostripCard extends HTMLElement {
     // A part that has hidden itself (the slider in fan and dry modes) takes its row gap with it.
     for (const w of this.shadowRoot.querySelectorAll(".part"))
       w.hidden = !!(c.collapse_when_off && off && COLLAPSIBLE.includes(w.dataset.part)) || w.firstElementChild.style.display === "none";
+    const shown = (n) => this.shadowRoot.querySelector(`.part[data-part=${n}]:not([hidden])`);
+    this.shadowRoot.querySelector(".body").classList.toggle("pair", !!(shown("modes") && shown("fan")));
     // Mode colour: an edge or a faint tint while running, fainter while idle, none when off.
     const action = s.attributes.hvac_action;
     const running = !off && action && !["idle", "off"].includes(action);
@@ -1406,6 +1414,7 @@ class ThermostripFloorplan extends HTMLElement {
       }).join("");
       this.shadowRoot.innerHTML = `<style>
         ha-card { padding: 14px 14px 12px; }
+        .pwide { container: plan / inline-size; }
         .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 2px 10px; }
         .title { font-size: 20px; font-weight: 500; }
         .right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -1430,9 +1439,16 @@ class ThermostripFloorplan extends HTMLElement {
         .room.none .nm { opacity: 0.4; }
         [hidden] { display: none !important; }
         .bars { display: flex; flex-direction: column; container-type: inline-size; font-size: var(--bt, 14px); }
-        .plans:not([hidden]) ~ .bars { margin-top: 18px; }
+        .pbox:not([hidden]) ~ .bars { margin-top: 18px; }
+        /* Phones: levels one under the other, so rooms stay big enough to read and tap. */
+        @container plan (max-width: 420px) { .plans { flex-direction: column; } .lvl { flex: none !important; width: 100%; } }
+        /* Double width: the bars sit beside the plan. */
+        @container plan (min-width: 690px) {
+          .main.both { display: grid; grid-template-columns: 3fr 2fr; gap: 28px; align-items: center; }
+          .main.both .bars { margin-top: 0; }
+        }
         .bh { order: -1; font-size: 13px; color: var(--secondary-text-color); margin: 0 0 4px 2px; }
-        .rb, .ax { display: grid; grid-template-columns: 28% 1fr 5.2em 3.9em; gap: 10px; align-items: center; }
+        .rb, .ax { display: grid; grid-template-columns: minmax(28%, 7.6em) 1fr 5.2em 3.9em; gap: 10px; align-items: center; }
         .rb { padding: 0.4em 2px; border-radius: 8px; cursor: pointer; user-select: none; -webkit-user-select: none; }
         .rb:focus-visible { outline: 2px solid var(--primary-color); }
         .rn { display: flex; gap: 5px; min-width: 0; color: var(--primary-text-color); }
@@ -1447,16 +1463,16 @@ class ThermostripFloorplan extends HTMLElement {
         .rb.outside { margin-top: 4px; border-top: 1px solid var(--divider-color, rgba(128,128,128,0.25)); border-radius: 0; }
         .ax { order: 999; padding: 0 2px; }
         .ax .t { grid-column: 2; background: none; height: auto; display: flex; justify-content: space-between; font-size: 11px; color: var(--secondary-text-color); }
-        @container (max-width: 420px) { .rb, .ax { grid-template-columns: 30% 1fr 3.9em; } .lohi { display: none; } }
+        @container (max-width: 420px) { .rb, .ax { grid-template-columns: minmax(30%, 7.6em) 1fr 3.9em; } .lohi { display: none; } }
         .scale { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--secondary-text-color); }
         .bar { flex: 1; height: 6px; border-radius: 3px; opacity: 0.8; }
       </style><ha-card><div class="top"><div class="title">${esc(c.title)}</div>
         <div class="right"><div class="sum"></div>${hasHum ? `<div class="seg"><button data-m="temp">Temperature</button><button data-m="hum">Humidity</button></div>` : ""}</div></div>
-        <div class="plans">${levels}</div>
-        <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div>
+        <div class="pwide"><div class="main ${esc(c.view)}"><div class="pbox"><div class="plans">${levels}</div>
+        <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div></div>
         ${c.view === "plan" ? "" : `<div class="bars"><div class="bh">Last 24 hours</div>${this._barRows()}
-          <div class="ax"><div class="t"></div></div></div>`}</ha-card>`;
-      if (c.view === "bars") for (const q of [".plans", ".scale"]) this.shadowRoot.querySelector(q).hidden = true;
+          <div class="ax"><div class="t"></div></div></div>`}</div></div></ha-card>`;
+      if (c.view === "bars") this.shadowRoot.querySelector(".pbox").hidden = true;
       this.style.setProperty("--bt", { large: "16px", extra_large: "19px" }[c.text_size] || "14px");
       this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); this._dayRange(); }));
       // Tap: where the reading comes from. That is the sensor's history, or the AC's controls when the AC

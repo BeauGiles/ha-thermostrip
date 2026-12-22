@@ -37,6 +37,12 @@ zones:
 
 Each part (`header`, `status`, `slider`, `modes`, `fan`, `zones`) takes `show: false` to leave it out, plus the same options as the matching tile feature below.
 
+### Width
+
+The cards adapt to the space they get. At double width the climate card puts modes and fan speeds on one row, and the floor plan puts its 24-hour bars beside the plan. On a phone the floor plan's levels stack.
+
+In a sections view a card is only as wide as its section, so set the section's width to 2 columns (edit the section, **Width**) and the card's to full. Home Assistant drops it back to one column on small screens.
+
 ## Features
 
 | Type | What it does |
