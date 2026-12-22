@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.9.0";
+const VERSION = "1.9.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1325,7 +1325,7 @@ class ThermostripFloorplan extends HTMLElement {
   _barRows() {
     const c = this._config;
     const row = (name, attrs, cls = "") => `<div class="rb${cls}" ${attrs} role="button" tabindex="0"><span class="rn"><span class="n">${esc(name)}</span><span class="rac"></span></span>
-      <span class="t"><span class="rng"></span><span class="dot"></span></span><span class="lohi"></span><span class="cur"></span></div>`;
+      <span class="l24"><span></span></span><span class="t"><span class="rng"></span><span class="dot"></span></span><span class="h24"><span></span></span><span class="cur"></span></div>`;
     return c.levels.map((l, li) => l.rooms.map((r, ri) => (r.entity || r.humidity ? row(r.name, `data-l="${li}" data-r="${ri}"`) : "")).join("")).join("")
       + (c.outside || c.outside_humidity ? row("Outside", "data-out", " outside") : "");
   }
@@ -1363,7 +1363,8 @@ class ThermostripFloorplan extends HTMLElement {
       dot.style.display = live ? "" : "none";
       if (live) dot.style.left = `${pct(v)}%`;
       const f = (n) => this._fmt(n, unit);
-      el.querySelector(".lohi").textContent = day ? `${this._fmt(a, "")}–${f(b)}` : "";
+      el.querySelector(".l24 span").textContent = day ? f(a) : "";
+      el.querySelector(".h24 span").textContent = day ? f(b) : "";
       el.querySelector(".cur").textContent = live ? f(v) + this._arrow(x.id, v) : "–";
       const ac = x.out || c.show_ac === false ? null : this._ac(r);
       const g = el.querySelector(".rac");
@@ -1445,10 +1446,10 @@ class ThermostripFloorplan extends HTMLElement {
         /* Double width: the bars sit beside the plan. */
         @container plan (min-width: 690px) {
           .main.both { display: grid; grid-template-columns: 3fr 2fr; gap: 28px; align-items: center; }
-          .main.both .bars { margin-top: 0; }
+          .main.both .bars { margin-top: 0; font-size: min(var(--bt, 14px), 16px); }
         }
         .bh { order: -1; font-size: 13px; color: var(--secondary-text-color); margin: 0 0 4px 2px; }
-        .rb, .ax { display: grid; grid-template-columns: minmax(28%, 7.6em) 1fr 5.2em 3.9em; gap: 10px; align-items: center; }
+        .rb, .ax { display: grid; grid-template-columns: minmax(24%, 7.6em) 2.6em 1fr 2.6em 3.9em; gap: 4px 10px; align-items: center; }
         .rb { padding: 0.4em 2px; border-radius: 8px; cursor: pointer; user-select: none; -webkit-user-select: none; }
         .rb:focus-visible { outline: 2px solid var(--primary-color); }
         .rn { display: flex; gap: 5px; min-width: 0; color: var(--primary-text-color); }
@@ -1457,13 +1458,21 @@ class ThermostripFloorplan extends HTMLElement {
         .rng { position: absolute; top: 0; bottom: 0; min-width: 0.75em; border-radius: 1em; opacity: 0.85; transition: left 0.6s, width 0.6s; }
         .dot { position: absolute; top: 50%; width: 0.6em; height: 1.2em; border-radius: 0.3em; transform: translate(-50%, -50%); box-sizing: border-box;
           background: var(--primary-text-color); border: 2px solid var(--card-background-color, #fff); transition: left 0.6s; }
-        .lohi { color: var(--secondary-text-color); font-size: 0.88em; text-align: right; white-space: nowrap; }
+        .l24, .h24 { color: var(--secondary-text-color); white-space: nowrap; }
+        .l24 span, .h24 span { font-size: 0.85em; }
+        .l24 { text-align: right; }
         .cur { font-weight: 600; text-align: right; white-space: nowrap; }
         .rb.stale .t, .rb.stale .cur { opacity: 0.4; }
         .rb.outside { margin-top: 4px; border-top: 1px solid var(--divider-color, rgba(128,128,128,0.25)); border-radius: 0; }
         .ax { order: 999; padding: 0 2px; }
-        .ax .t { grid-column: 2; background: none; height: auto; display: flex; justify-content: space-between; font-size: 11px; color: var(--secondary-text-color); }
-        @container (max-width: 420px) { .rb, .ax { grid-template-columns: minmax(30%, 7.6em) 1fr 3.9em; } .lohi { display: none; } }
+        .ax .t { grid-column: 3; background: none; height: auto; display: flex; justify-content: space-between; font-size: 11px; color: var(--secondary-text-color); }
+        /* Narrow: name and reading on top, the bar with its low and high underneath. */
+        @container (max-width: 520px) {
+          .rb, .ax { grid-template-columns: 2.4em 1fr 1.5em 2.4em; }
+          .rb { grid-template-areas: "n n c c" "l t t h"; row-gap: 1px; padding: 0.3em 2px; line-height: 1.15; }
+          .rn { grid-area: n; } .cur { grid-area: c; } .l24 { grid-area: l; text-align: left; } .h24 { grid-area: h; text-align: right; }
+          .rb .t { grid-area: t; } .ax .t { grid-column: 2 / 4; }
+        }
         .scale { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--secondary-text-color); }
         .bar { flex: 1; height: 6px; border-radius: 3px; opacity: 0.8; }
       </style><ha-card><div class="top"><div class="title">${esc(c.title)}</div>

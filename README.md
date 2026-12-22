@@ -215,7 +215,7 @@ More floor plan options:
 
 | Option | Default | What it does |
 |---|---|---|
-| `view` | `plan` | `both` adds a bar for each room under the plan, hottest first: its low to high over the last 24 hours, with a marker for now. `bars` shows only the bars, and rooms then need no `rect` |
+| `view` | `plan` | `both` adds a bar for each room under the plan, hottest first: its low and high over the last 24 hours, with a marker for now. `bars` shows only the bars, and rooms then need no `rect` |
 | `text_size` | `medium` | Room names and readings: `medium`, `large` or `extra_large`. Bigger text shrinks to fit small rooms, and long names wrap |
 | room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
 | room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |
