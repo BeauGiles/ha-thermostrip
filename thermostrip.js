@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.9.1";
+const VERSION = "1.10.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1649,10 +1649,57 @@ const formToRoom = (d, old) => {
   return r;
 };
 
+// A room filled in from a Home Assistant area: its name, sensors and any AC in it.
+const roomFromArea = (h, id) => {
+  const area = h.areas?.[id] || {};
+  const areaOf = (e) => e.area_id || h.devices?.[e.device_id]?.area_id;
+  const here = Object.values(h.entities || {}).filter((e) => areaOf(e) === id && !e.hidden && !e.entity_category && h.states[e.entity_id]);
+  const acs = here.filter((e) => e.entity_id.startsWith("climate."));
+  const acDevices = acs.map((e) => e.device_id).filter(Boolean);
+  // The sensor chosen in the area's own settings wins, then one with a reading, then one that isn't the AC's.
+  const pick = (kind) => {
+    const chosen = area[`${kind}_entity_id`];
+    if (chosen && h.states[chosen]) return chosen;
+    const rank = (e) => (Number.isFinite(num(h.states[e.entity_id].state)) ? 0 : 2) + (acDevices.includes(e.device_id) ? 1 : 0);
+    return here.filter((e) => e.entity_id.startsWith("sensor.") && h.states[e.entity_id].attributes?.device_class === kind)
+      .sort((a, b) => rank(a) - rank(b))[0]?.entity_id;
+  };
+  const room = { name: area.name || "New room" }, entity = pick("temperature"), humidity = pick("humidity");
+  if (entity) room.entity = entity;
+  if (humidity) room.humidity = humidity;
+  if (acs.length) room.climate = acs.map((e) => e.entity_id);
+  return room;
+};
+// Moves one edge or side to the nearest wall within reach, or to the nearest 5.
+const snapTo = (edges, walls, reach) => {
+  let best = null;
+  for (const e of edges) for (const w of walls) if (Math.abs(w - e) <= reach && (best === null || Math.abs(w - e) < Math.abs(best))) best = w - e;
+  return best === null ? Math.round(edges[0] / 5) * 5 - edges[0] : best;
+};
+const rectOf = (r) => r.rect || [0, 0, 150, 150];
+const CANVAS_MAX = 420, MIN_ROOM = 20;
+
 class ThermostripFloorplanEditor extends HTMLElement {
-  setConfig(config) { this._config = config; this._render(); }
+  setConfig(config) {
+    // Changed somewhere else, such as the YAML view: the undo steps no longer fit.
+    if (this._config && JSON.stringify(config) !== JSON.stringify(this._config)) this._undo = [];
+    this._config = config;
+    this._render();
+  }
   set hass(h) { this._hass = h; this._render(); }
-  _save(config) {
+  connectedCallback() {
+    this._size = new ResizeObserver(() => this._drawAll());
+    this._size.observe(this);
+  }
+  disconnectedCallback() { this._size?.disconnect(); }
+  _save(config, undoing) {
+    if (!undoing) {
+      // Typing counts as one step.
+      const now = Date.now(), quick = this._typing && now - (this._savedAt || 0) < 1500;
+      this._undo = this._undo || [];
+      if (!quick) this._undo = [...this._undo.slice(-49), this._config];
+      this._savedAt = this._typing ? now : 0;
+    }
     this._config = config;
     this._render();
     this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
@@ -1663,10 +1710,146 @@ class ThermostripFloorplanEditor extends HTMLElement {
     fn(levels);
     this._save({ ...this._config, levels });
   }
+  _undoLast() {
+    const last = this._undo?.pop();
+    if (!last) return;
+    this._savedAt = 0;
+    this._stale = true;
+    this._drag = null;
+    this._save(last, true);
+  }
+  _add(li, room) {
+    const at = this._config.levels[li].rooms?.length || 0;
+    this._open = this._sel = `${li}.${at}`;
+    this._edit((ls) => {
+      // New rooms start under the others on this level.
+      const rs = ls[li].rooms.map(rectOf);
+      const x = rs.length ? Math.min(...rs.map((r) => r[0])) : 0;
+      const y = rs.length ? Math.max(...rs.map((r) => r[1] + r[3])) : 0;
+      ls[li].rooms.push({ ...room, rect: [x, y, 150, 150] });
+    });
+  }
+  // Marks a room on the plan, and opens its settings when asked.
+  _select(li, ri, open) {
+    this._sel = `${li}.${ri}`;
+    if (open) {
+      this._open = this._sel;
+      for (const e of this._roomEls) {
+        const on = e.li === li && e.ri === ri;
+        e.d.open = on;
+        if (on) requestAnimationFrame(() => e.d.scrollIntoView({ block: "nearest", behavior: "smooth" }));
+      }
+    }
+    this._render();
+  }
+  _drawAll() { (this._plans || []).forEach((_, li) => this._draw(li)); }
+  _draw(li) {
+    const svg = this._plans[li], rooms = this._config.levels[li]?.rooms || [];
+    if (!svg || this._drag) return;
+    svg.style.display = rooms.length ? "" : "none";
+    if (!rooms.length) return;
+    const rs = rooms.map(rectOf), width = svg.clientWidth || 400;
+    const key = JSON.stringify([rooms.map((r) => [r.name, r.rect]), this._sel, width]);
+    if (svg._key === key) return;
+    svg._key = key;
+    const x0 = Math.min(...rs.map((r) => r[0])), y0 = Math.min(...rs.map((r) => r[1]));
+    const w = Math.max(...rs.map((r) => r[0] + r[2])) - x0, h = Math.max(...rs.map((r) => r[1] + r[3])) - y0;
+    const pad = Math.max(w, h) * 0.08;
+    svg.setAttribute("viewBox", `${x0 - pad} ${y0 - pad} ${w + pad * 2} ${h + pad * 2}`);
+    // Plan units per screen pixel, so handles and names stay the same size on any plan.
+    const px = svg._px = 1 / Math.min(width / (w + pad * 2), CANVAS_MAX / (h + pad * 2));
+    // The selected room is drawn last, so its handles are never covered.
+    const order = rooms.map((_, i) => i).sort((a, b) => (this._sel === `${li}.${a}`) - (this._sel === `${li}.${b}`));
+    svg.innerHTML = order.map((ri) => {
+      const [x, y, rw, rh] = rs[ri], on = this._sel === `${li}.${ri}`, name = rooms[ri].name || "Unnamed room";
+      const fs = Math.min(15 * px, rh * 0.6, (rw * 0.9) / (name.length * 0.56));
+      const corners = on ? [[0, 0], [1, 0], [0, 1], [1, 1]].map(([cx, cy]) =>
+        `<g class="hd" data-c="${cx}${cy}" style="cursor:${cx === cy ? "nwse" : "nesw"}-resize"><circle class="hit" r="${16 * px}"/><circle class="knob" r="${6 * px}"/></g>`).join("") : "";
+      return `<g class="rm${on ? " on" : ""}" data-r="${ri}" tabindex="0" role="button" aria-label="${esc(name)}">
+        <rect rx="${4 * px}"/><text font-size="${fs}">${esc(name)}</text>${corners}</g>`;
+    }).join("");
+    order.forEach((ri) => this._place(svg.querySelector(`[data-r="${ri}"]`), rs[ri]));
+  }
+  _place(g, [x, y, w, h]) {
+    const rect = g.querySelector("rect"), text = g.querySelector("text");
+    for (const [k, v] of Object.entries({ x, y, width: w, height: h })) rect.setAttribute(k, v);
+    text.setAttribute("x", x + w / 2);
+    text.setAttribute("y", y + h / 2);
+    g.querySelectorAll(".hd").forEach((c) => c.setAttribute("transform", `translate(${x + w * c.dataset.c[0]} ${y + h * c.dataset.c[1]})`));
+  }
+  _plan(li) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "plan");
+    const at = (e) => new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    const setRect = (ri, rect) => this._edit((ls) => { ls[li].rooms[ri] = { ...ls[li].rooms[ri], rect }; });
+    svg.addEventListener("pointerdown", (e) => {
+      const g = e.target.closest(".rm");
+      if (!g || e.button || this._drag) return;
+      const p = at(e), ri = Number(g.dataset.r);
+      const rooms = this._config.levels[li].rooms, others = rooms.filter((_, i) => i !== ri).map(rectOf);
+      const rect = [...rectOf(rooms[ri])];
+      this._drag = { id: e.pointerId, g, ri, p, cx: e.clientX, cy: e.clientY, from: rect, rect, corner: e.target.closest(".hd")?.dataset.c, moved: false,
+        xs: others.flatMap((r) => [r[0], r[0] + r[2]]), ys: others.flatMap((r) => [r[1], r[1] + r[3]]) };
+      svg.setPointerCapture?.(e.pointerId);
+    });
+    svg.addEventListener("pointermove", (e) => {
+      const d = this._drag;
+      if (!d || e.pointerId !== d.id) return;
+      if (!d.moved && Math.hypot(e.clientX - d.cx, e.clientY - d.cy) < 4) return;
+      d.moved = true;
+      const p = at(e), dx = p.x - d.p.x, dy = p.y - d.p.y, reach = 8 * svg._px;
+      const axis = (start, size, by, walls, side) => {
+        if (side === undefined) {
+          const s = start + by;
+          return [Math.round(s + snapTo([s, s + size], walls, reach)), size];
+        }
+        const fixed = side === "1" ? start : start + size;
+        let edge = (side === "1" ? start + size : start) + by;
+        edge = Math.round(edge + snapTo([edge], walls, reach));
+        return side === "1" ? [start, Math.max(MIN_ROOM, edge - fixed)] : [Math.min(edge, fixed - MIN_ROOM), Math.max(MIN_ROOM, fixed - edge)];
+      };
+      const [x, w] = axis(d.from[0], d.from[2], dx, d.xs, d.corner?.[0]);
+      const [y, h] = axis(d.from[1], d.from[3], dy, d.ys, d.corner?.[1]);
+      d.rect = [x, y, w, h];
+      this._place(d.g, d.rect);
+    });
+    const end = (e, keep) => {
+      const d = this._drag;
+      if (!d || e.pointerId !== d.id) return;
+      this._drag = null;
+      if (!d.moved) { if (keep) this._select(li, d.ri, true); return; }
+      svg._key = null;
+      if (keep) {
+        this._sel = `${li}.${d.ri}`;
+        if (d.rect.some((v, i) => v !== d.from[i])) { setRect(d.ri, d.rect); return; }
+      }
+      this._draw(li);
+    };
+    svg.addEventListener("pointerup", (e) => end(e, true));
+    // On a phone, the page started scrolling instead: put the room back.
+    svg.addEventListener("pointercancel", (e) => end(e, false));
+    svg.addEventListener("keydown", (e) => {
+      const g = e.target.closest?.(".rm");
+      if (!g) return;
+      const ri = Number(g.dataset.r);
+      const by = { ArrowLeft: [-5, 0], ArrowRight: [5, 0], ArrowUp: [0, -5], ArrowDown: [0, 5] }[e.key];
+      if (!by && e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!by) this._select(li, ri, true);
+      else {
+        const [x, y, w, h] = rectOf(this._config.levels[li].rooms[ri]);
+        this._sel = `${li}.${ri}`;
+        setRect(ri, e.shiftKey ? [x, y, Math.max(MIN_ROOM, w + by[0]), Math.max(MIN_ROOM, h + by[1])] : [x + by[0], y + by[1], w, h]);
+      }
+      svg.querySelector(`[data-r="${ri}"]`)?.focus();
+    });
+    return svg;
+  }
   _form(onChange) {
     const f = document.createElement("ha-form");
     f.computeLabel = (s) => s.hint || PLAN_LABELS[s.name] || s.name;
-    f.addEventListener("value-changed", (e) => { e.stopPropagation(); onChange(e.detail.value); });
+    f.addEventListener("value-changed", (e) => { e.stopPropagation(); this._typing = true; try { onChange(e.detail.value); } finally { this._typing = false; } });
     return f;
   }
   _button(text, label, onClick, disabled) {
@@ -1693,6 +1876,21 @@ class ThermostripFloorplanEditor extends HTMLElement {
       button { border: 0; border-radius: 8px; padding: 8px 12px; font: inherit; font-size: 14px; cursor: pointer;
         color: var(--primary-text-color); background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.08); }
       button:disabled { opacity: 0.35; cursor: default; }
+      .tools { display: flex; align-items: center; gap: 12px; margin-top: 20px; }
+      .tools span { flex: 1; font-size: 13px; color: var(--secondary-text-color); }
+      .plan { display: block; width: 100%; height: auto; max-height: ${CANVAS_MAX}px; margin-bottom: 8px; border-radius: 10px;
+        background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.04); user-select: none; -webkit-user-select: none; }
+      .rm { cursor: move; outline: none; }
+      .rm rect { fill: rgba(var(--rgb-primary-text-color, 128,128,128), 0.12); stroke: var(--card-background-color, #fff); stroke-width: 2; vector-effect: non-scaling-stroke; }
+      .rm:hover rect, .rm:focus-visible rect { fill: rgba(var(--rgb-primary-text-color, 128,128,128), 0.2); }
+      .rm.on rect, .rm:focus-visible rect { stroke: var(--primary-color); }
+      /* Phones: tap a room first, then drag it, so swiping over the plan still scrolls. */
+      .rm.on, .hd { touch-action: none; }
+      .rm text { text-anchor: middle; dominant-baseline: middle; fill: var(--primary-text-color); pointer-events: none; }
+      .hit { fill: transparent; }
+      .knob { fill: var(--primary-color); stroke: var(--card-background-color, #fff); stroke-width: 2; vector-effect: non-scaling-stroke; }
+      .adds { display: flex; align-items: flex-end; gap: 8px; }
+      .adds ha-form { flex: 1; }
     </style><div class="body"></div>`;
     const body = this.shadowRoot.querySelector(".body");
     const levels = this._config.levels || [];
@@ -1709,7 +1907,16 @@ class ThermostripFloorplanEditor extends HTMLElement {
     });
     body.appendChild(this._general);
     this._levelForms = [];
+    this._areaForms = [];
     this._roomEls = [];
+    this._plans = [];
+    this._drag = null;
+    const tools = document.createElement("div");
+    tools.className = "tools";
+    this._hint = document.createElement("span");
+    this._undoButton = this._button("Undo", "Undo the last change", () => this._undoLast());
+    tools.append(this._hint, this._undoButton);
+    body.appendChild(tools);
     levels.forEach((lv, li) => {
       const wrap = document.createElement("div");
       wrap.className = "lv";
@@ -1719,10 +1926,12 @@ class ThermostripFloorplanEditor extends HTMLElement {
       this._levelForms.push(lf);
       head.append(lf, this._button("Remove level", `Remove ${lv.name || "level"} and its rooms`, () => {
         if ((lv.rooms || []).length && !confirm(`Remove ${lv.name || "this level"} and its rooms?`)) return;
-        this._open = null;
+        this._open = this._sel = null;
+        this._stale = true;
         this._edit((ls) => ls.splice(li, 1));
       }, levels.length < 2));
       wrap.appendChild(head);
+      if (this._config.view !== "bars") wrap.appendChild(this._plans[li] = this._plan(li));
       const rooms = lv.rooms || [];
       rooms.forEach((room, ri) => {
         const d = document.createElement("details");
@@ -1730,14 +1939,14 @@ class ThermostripFloorplanEditor extends HTMLElement {
         const sum = document.createElement("summary");
         const nm = document.createElement("span");
         nm.className = "nm";
-        const move = (to) => { this._open = null; this._stale = true; this._edit((ls) => ls[li].rooms.splice(to, 0, ls[li].rooms.splice(ri, 1)[0])); };
+        const move = (to) => { this._open = this._sel = null; this._stale = true; this._edit((ls) => ls[li].rooms.splice(to, 0, ls[li].rooms.splice(ri, 1)[0])); };
         sum.append(nm, this._button("↑", "Move up", () => move(ri - 1), !ri),
           this._button("↓", "Move down", () => move(ri + 1), ri === rooms.length - 1),
-          this._button("Remove", "Remove room", () => { this._open = null; this._edit((ls) => ls[li].rooms.splice(ri, 1)); }));
+          this._button("Remove", "Remove room", () => { this._open = this._sel = null; this._edit((ls) => ls[li].rooms.splice(ri, 1)); }));
         const form = this._form((v) => this._edit((ls) => { ls[li].rooms[ri] = formToRoom(v, ls[li].rooms[ri]); }));
         // Rooms are filled in when first opened; a big house has a lot of pickers.
         d.addEventListener("toggle", () => {
-          if (d.open) this._open = `${li}.${ri}`;
+          if (d.open) this._open = this._sel = `${li}.${ri}`;
           else if (this._open === `${li}.${ri}`) this._open = null;
           this._render();
         });
@@ -1745,22 +1954,18 @@ class ThermostripFloorplanEditor extends HTMLElement {
         wrap.appendChild(d);
         this._roomEls.push({ li, ri, d, nm, form });
       });
-      wrap.appendChild(this._button("Add room", "Add a room", () => {
-        this._open = `${li}.${rooms.length}`;
-        this._edit((ls) => {
-          // New rooms start under the others on this level.
-          const rs = ls[li].rooms.map((r) => r.rect);
-          const x = rs.length ? Math.min(...rs.map((r) => r[0])) : 0;
-          const y = rs.length ? Math.max(...rs.map((r) => r[1] + r[3])) : 0;
-          ls[li].rooms.push({ name: "New room", rect: [x, y, 150, 150] });
-        });
-      }));
+      const adds = document.createElement("div");
+      adds.className = "adds";
+      const area = this._form((v) => { this._typing = false; if (v.area) this._add(li, roomFromArea(this._hass, v.area)); });
+      this._areaForms.push(area);
+      adds.append(area, this._button("Add empty room", "Add an empty room", () => this._add(li, { name: "New room" })));
+      wrap.appendChild(adds);
       body.appendChild(wrap);
     });
     const add = document.createElement("div");
     add.className = "lv";
     add.appendChild(this._button("Add level", "Add a level", () => {
-      this._open = null;
+      this._open = this._sel = null;
       this._edit((ls) => ls.push({ name: "New level", rooms: [{ name: "New room", rect: [0, 0, 150, 150] }] }));
     }));
     body.appendChild(add);
@@ -1770,7 +1975,7 @@ class ThermostripFloorplanEditor extends HTMLElement {
     if (!c || !h) return;
     // Rebuild only when levels or rooms are added, removed or moved, so typing never loses focus.
     const levels = c.levels || [];
-    const shape = JSON.stringify(levels.map((l) => (l.rooms || []).length));
+    const shape = JSON.stringify([c.view === "bars", levels.map((l) => (l.rooms || []).length)]);
     if (this._shape !== shape || this._stale) {
       this._shape = shape;
       this._stale = false;
@@ -1786,6 +1991,10 @@ class ThermostripFloorplanEditor extends HTMLElement {
     const { levels: _l, type: _t, ...general } = c;
     fill(this._general, PLAN_SCHEMA, { ...PLAN_DEFAULTS, ...general });
     this._levelForms.forEach((f, i) => fill(f, [{ name: "name", hint: "Level", selector: { text: {} } }], { name: levels[i].name || "" }));
+    this._areaForms.forEach((f) => fill(f, [{ name: "area", hint: "Add a room from an area", selector: { area: {} } }], {}));
+    this._undoButton.disabled = !this._undo?.length;
+    this._hint.textContent = c.view === "bars" ? "" : "Drag a room to move it, or its corners to resize it. Tap it for its settings.";
+    this._drawAll();
     for (const { li, ri, d, nm, form } of this._roomEls) {
       const room = levels[li].rooms[ri];
       nm.textContent = room.name || "Unnamed room";

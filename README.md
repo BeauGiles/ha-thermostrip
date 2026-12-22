@@ -209,7 +209,12 @@ levels:
         rect: [695, 450, 165, 165]
 ```
 
-Everything can be set in the visual editor: open a room to choose its sensors, AC and position, and the preview updates as you type.
+Everything can be set in the visual editor, and the preview updates as you go:
+
+- **Move and resize**: drag a room to move it, or select it and drag a corner. Edges snap to the other rooms on that level. On a phone, tap a room first, then drag it. With a keyboard, use the arrow keys, and Shift with them to resize.
+- **Edit a room**: tap it on the plan to open its settings, including exact position numbers.
+- **Add a room**: pick a Home Assistant area to fill in the name, temperature and humidity sensors and any AC in that area, or start with an empty room.
+- **Undo** steps back through your changes.
 
 More floor plan options:
 
