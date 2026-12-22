@@ -209,6 +209,7 @@ More floor plan options:
 
 | Option | Default | What it does |
 |---|---|---|
+| `view` | `plan` | `both` adds a bar for each room under the plan, hottest first: its low to high over the last 24 hours, with a marker for now. `bars` shows only the bars, and rooms then need no `rect` |
 | `text_size` | `medium` | Room names and readings: `medium`, `large` or `extra_large`. Bigger text shrinks to fit small rooms, and long names wrap |
 | room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
 | room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |
@@ -217,7 +218,7 @@ More floor plan options:
 | `show_trend` | `true` | ↑ or ↓ when a reading has moved `trend_threshold` (0.3) over `trend_minutes` (30) |
 | `stale_minutes` | `120` | Fade a reading that hasn't updated for this long, and show its age |
 | `show_ac` | `true` | AC markers |
-| `tap` | `climate` | Tap opens the room's AC (its own unit first, else the zoned one); hold opens the sensor's history. `sensor` swaps them |
+| `tap` | `auto` | Tap opens the sensor's history, or the AC's controls when the reading comes from the AC itself or the room has no sensor. Hold opens the other one. `sensor` or `climate` always opens that one first |
 
 ### Fan speeds with Auto variants
 

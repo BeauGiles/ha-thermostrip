@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.7.0";
+const VERSION = "1.8.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1243,14 +1243,16 @@ class ThermostripFloorplan extends HTMLElement {
   }
   setConfig(config) {
     if (!Array.isArray(config?.levels)) throw new Error("Add levels, each with rooms");
-    this._config = { min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120, trend_minutes: 30, trend_threshold: 0.3, ...config };
+    this._config = { min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120, trend_minutes: 30, trend_threshold: 0.3, view: "plan", ...config };
+    // Rooms used only for the bars need no position.
+    this._config.levels = config.levels.map((l) => ({ ...l, rooms: (l.rooms || []).map((r) => (r.rect ? r : { ...r, rect: [0, 0, 150, 150] })) }));
     this._mode = this._mode || "temp";
     this._built = false;
     this._trend = {};
     this._histAt = 0;
     this._render();
   }
-  set hass(h) { this._hass = h; this._render(); this._history(); }
+  set hass(h) { this._hass = h; this._render(); this._history(); this._dayRange(); }
   connectedCallback() { this._tick = setInterval(() => this._render(), 60000); }
   disconnectedCallback() { clearInterval(this._tick); }
   getCardSize() { return 6; }
@@ -1283,6 +1285,85 @@ class ThermostripFloorplan extends HTMLElement {
       this._trend = t;
       this._render();
     } catch (e) { /* history unavailable: no arrows */ }
+  }
+  // Each sensor's low and high over the last 24 hours, for the bars. Refreshed every 10 minutes;
+  // the current reading stretches the bar in between.
+  async _dayRange() {
+    const c = this._config, h = this._hass;
+    if (!c || !h?.callWS || c.view === "plan") return;
+    const hum = this._mode === "hum";
+    const ids = [...new Set([...this._rooms().flatMap((r) => [].concat((hum ? r.humidity : r.entity) || [])),
+      ...[].concat((hum ? c.outside_humidity : c.outside) || [])])];
+    const key = ids.join();
+    this._dayAt = this._dayAt || {};
+    if (!ids.length || Date.now() - (this._dayAt[key] || 0) < 600000) return;
+    this._dayAt[key] = Date.now();
+    try {
+      const res = await h.callWS({ type: "history/history_during_period", entity_ids: ids, minimal_response: true,
+        no_attributes: true, start_time: new Date(Date.now() - 86400000).toISOString() });
+      const day = { ...this._day };
+      for (const [id, list] of Object.entries(res || {})) {
+        let lo = Infinity, hi = -Infinity;
+        for (const x of list || []) {
+          const v = num(x.s);
+          if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+        }
+        if (lo <= hi) day[id] = { lo, hi };
+      }
+      this._day = day;
+      this._render();
+    } catch (e) { /* history unavailable: dots only */ }
+  }
+  _barRows() {
+    const c = this._config;
+    const row = (name, attrs, cls = "") => `<div class="rb${cls}" ${attrs} role="button" tabindex="0"><span class="rn"><span class="n">${esc(name)}</span><span class="rac"></span></span>
+      <span class="t"><span class="rng"></span><span class="dot"></span></span><span class="lohi"></span><span class="cur"></span></div>`;
+    return c.levels.map((l, li) => l.rooms.map((r, ri) => (r.entity || r.humidity ? row(r.name, `data-l="${li}" data-r="${ri}"`) : "")).join("")).join("")
+      + (c.outside || c.outside_humidity ? row("Outside", "data-out", " outside") : "");
+  }
+  _bars(hum, lo, hi, stops, unit) {
+    const c = this._config;
+    const rows = [];
+    for (const el of this.shadowRoot.querySelectorAll(".rb")) {
+      const out = el.dataset.out !== undefined;
+      const r = out ? { name: "Outside" } : c.levels[el.dataset.l].rooms[el.dataset.r];
+      const src = out ? (hum ? c.outside_humidity : c.outside) : hum ? r.humidity : r.entity;
+      const { id, v, st } = this._read(src);
+      const live = Number.isFinite(v), day = this._day?.[id];
+      const stale = !!(live && c.stale_minutes && Date.now() - new Date(st.last_updated).getTime() > c.stale_minutes * 60000);
+      const a = Math.min(day?.lo ?? Infinity, live ? v : Infinity), b = Math.max(day?.hi ?? -Infinity, live ? v : -Infinity);
+      el.hidden = !src;
+      if (src) rows.push({ el, r, out, id, v, live, stale, day, a, b });
+    }
+    // The plan's colour scale, stretched when a reading falls outside it.
+    const x0 = Math.min(lo, ...rows.map((x) => Math.floor(x.a))), x1 = Math.max(hi, ...rows.map((x) => Math.ceil(x.b)));
+    const pct = (v) => ((v - x0) / (x1 - x0)) * 100;
+    const colour = (v) => stopColour(stops, (v - lo) / (hi - lo));
+    // Hottest first, then rooms with old or no readings, with outside at the bottom.
+    const rank = (x) => (x.out ? 3 : !x.live ? 2 : x.stale ? 1 : 0);
+    rows.sort((p, q) => rank(p) - rank(q) || q.v - p.v || 0).forEach((x, i) => {
+      const { el, r, a, b, v, live, day } = x;
+      el.style.order = i;
+      el.classList.toggle("stale", x.stale || !live);
+      const bar = el.querySelector(".rng"), dot = el.querySelector(".dot");
+      bar.style.display = day ? "" : "none";
+      if (day) {
+        bar.style.left = `${pct(a)}%`;
+        bar.style.width = `${pct(b) - pct(a)}%`;
+        bar.style.background = `linear-gradient(90deg, ${[0, 0.25, 0.5, 0.75, 1].map((f) => colour(a + (b - a) * f)).join(",")})`;
+      }
+      dot.style.display = live ? "" : "none";
+      if (live) dot.style.left = `${pct(v)}%`;
+      const f = (n) => this._fmt(n, unit);
+      el.querySelector(".lohi").textContent = day ? `${this._fmt(a, "")}–${f(b)}` : "";
+      el.querySelector(".cur").textContent = live ? f(v) + this._arrow(x.id, v) : "–";
+      const ac = x.out || c.show_ac === false ? null : this._ac(r);
+      const g = el.querySelector(".rac");
+      g.textContent = ac ? AC_GLYPH[ac] || "" : "";
+      g.style.color = ac ? MODE_COLOR[ac] || "" : "";
+      el.setAttribute("aria-label", `${r.name}: ${live ? f(v) : "no reading"}${day ? `, ${f(a)} to ${f(b)} in the last 24 hours` : ""}`);
+    });
+    this.shadowRoot.querySelector(".ax .t").innerHTML = [x0, (x0 + x1) / 2, x1].map((v) => `<span>${this._fmt(v, unit)}</span>`).join("");
   }
   _arrow(id, v) {
     const from = this._trend[id];
@@ -1347,28 +1428,66 @@ class ThermostripFloorplan extends HTMLElement {
         .age { fill: var(--secondary-text-color); }
         .ac { font-weight: 700; }
         .room.none .nm { opacity: 0.4; }
+        [hidden] { display: none !important; }
+        .bars { display: flex; flex-direction: column; container-type: inline-size; font-size: var(--bt, 14px); }
+        .plans:not([hidden]) ~ .bars { margin-top: 18px; }
+        .bh { order: -1; font-size: 13px; color: var(--secondary-text-color); margin: 0 0 4px 2px; }
+        .rb, .ax { display: grid; grid-template-columns: 28% 1fr 5.2em 3.9em; gap: 10px; align-items: center; }
+        .rb { padding: 0.4em 2px; border-radius: 8px; cursor: pointer; user-select: none; -webkit-user-select: none; }
+        .rb:focus-visible { outline: 2px solid var(--primary-color); }
+        .rn { display: flex; gap: 5px; min-width: 0; color: var(--primary-text-color); }
+        .rn .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .t { position: relative; height: 0.75em; border-radius: 1em; background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.07); }
+        .rng { position: absolute; top: 0; bottom: 0; min-width: 0.75em; border-radius: 1em; opacity: 0.85; transition: left 0.6s, width 0.6s; }
+        .dot { position: absolute; top: 50%; width: 0.6em; height: 1.2em; border-radius: 0.3em; transform: translate(-50%, -50%); box-sizing: border-box;
+          background: var(--primary-text-color); border: 2px solid var(--card-background-color, #fff); transition: left 0.6s; }
+        .lohi { color: var(--secondary-text-color); font-size: 0.88em; text-align: right; white-space: nowrap; }
+        .cur { font-weight: 600; text-align: right; white-space: nowrap; }
+        .rb.stale .t, .rb.stale .cur { opacity: 0.4; }
+        .rb.outside { margin-top: 4px; border-top: 1px solid var(--divider-color, rgba(128,128,128,0.25)); border-radius: 0; }
+        .ax { order: 999; padding: 0 2px; }
+        .ax .t { grid-column: 2; background: none; height: auto; display: flex; justify-content: space-between; font-size: 11px; color: var(--secondary-text-color); }
+        @container (max-width: 420px) { .rb, .ax { grid-template-columns: 30% 1fr 3.9em; } .lohi { display: none; } }
         .scale { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--secondary-text-color); }
         .bar { flex: 1; height: 6px; border-radius: 3px; opacity: 0.8; }
       </style><ha-card><div class="top"><div class="title">${esc(c.title)}</div>
         <div class="right"><div class="sum"></div>${hasHum ? `<div class="seg"><button data-m="temp">Temperature</button><button data-m="hum">Humidity</button></div>` : ""}</div></div>
         <div class="plans">${levels}</div>
-        <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div></ha-card>`;
-      this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); }));
-      // Tap: the room's AC (its own unit first, else a zoned one). Hold, or rooms without AC: the sensor.
+        <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div>
+        ${c.view === "plan" ? "" : `<div class="bars"><div class="bh">Last 24 hours</div>${this._barRows()}
+          <div class="ax"><div class="t"></div></div></div>`}</ha-card>`;
+      if (c.view === "bars") for (const q of [".plans", ".scale"]) this.shadowRoot.querySelector(q).hidden = true;
+      this.style.setProperty("--bt", { large: "16px", extra_large: "19px" }[c.text_size] || "14px");
+      this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); this._dayRange(); }));
+      // Tap: where the reading comes from. That is the sensor's history, or the AC's controls when the AC
+      // itself is taking the reading. Rooms with no sensor open their AC. Hold opens the other one.
       const open = (id) => id && this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
       const sensor = (r) => this._read(this._mode === "hum" ? r.humidity : r.entity).id;
       const ac = (r) => {
         const list = [].concat(r.climate || []).map((x) => (typeof x === "string" ? { entity: x } : x));
         return (list.find((x) => !x.zone) || list[0] || {}).entity;
       };
-      this.shadowRoot.querySelectorAll(".room").forEach((g) => {
-        const r = c.levels[g.dataset.l].rooms[g.dataset.r];
+      // The room's AC that this sensor belongs to, if any.
+      const sourceAc = (r) => {
+        const dev = (id) => this._hass.entities?.[id]?.device_id;
+        const from = dev(sensor(r));
+        return from && [].concat(r.climate || []).map((x) => (typeof x === "string" ? x : x.entity)).find((id) => dev(id) === from);
+      };
+      const targets = (r) => {
+        const s = sensor(r), src = sourceAc(r), a = src || ac(r);
+        const acFirst = c.tap === "climate" || (c.tap !== "sensor" && !!src);
+        const [tap, hold] = acFirst ? [a, s] : [s, a];
+        return { tap: tap || hold, hold: hold || tap };
+      };
+      this.shadowRoot.querySelectorAll(".room, .rb").forEach((g) => {
+        const r = g.dataset.out !== undefined ? { entity: c.outside, humidity: c.outside_humidity } : c.levels[g.dataset.l].rooms[g.dataset.r];
+        g.addEventListener("keydown", (e) => { if (e.key === "Enter") open(targets(r).tap); });
         let timer, held = false;
-        g.addEventListener("pointerdown", () => { held = false; timer = setTimeout(() => { held = true; open(sensor(r)); }, 500); });
+        g.addEventListener("pointerdown", () => { held = false; timer = setTimeout(() => { held = true; open(targets(r).hold); }, 500); });
         for (const ev of ["pointerup", "pointerleave", "pointercancel"]) g.addEventListener(ev, () => clearTimeout(timer));
         g.addEventListener("click", () => {
           if (held) return;
-          open(c.tap === "sensor" ? sensor(r) || ac(r) : ac(r) || sensor(r));
+          open(targets(r).tap);
         });
       });
     }
@@ -1402,6 +1521,7 @@ class ThermostripFloorplan extends HTMLElement {
       } else rect.style.fill = "";
       g.classList.remove("hot");
     }
+    if (c.view !== "plan") this._bars(hum, lo, hi, stops, unit);
     if (top) top.g.classList.add("hot");
     const parts = [];
     if (top) parts.push(`${hum ? "Most humid" : "Hottest"} <b>${esc(top.name)} ${this._fmt(top.v, unit)}</b>`);
@@ -1414,10 +1534,10 @@ class ThermostripFloorplan extends HTMLElement {
   }
 }
 // ---------------------------------------------------------------- floor plan editor
-const PLAN_DEFAULTS = { text_size: "medium", min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120,
-  trend_minutes: 30, trend_threshold: 0.3, show_trend: true, show_ac: true, tap: "climate", strength: 55 };
+const PLAN_DEFAULTS = { view: "plan", text_size: "medium", min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120,
+  trend_minutes: 30, trend_threshold: 0.3, show_trend: true, show_ac: true, tap: "auto", strength: 55 };
 const PLAN_LABELS = {
-  title: "Title", text_size: "Text size", min: "Coldest colour at", max: "Hottest colour at",
+  title: "Title", view: "Show", text_size: "Text size", min: "Coldest colour at", max: "Hottest colour at",
   outside: "Outside temperature", outside_humidity: "Outside humidity",
   humidity_min: "Driest colour at", humidity_max: "Most humid colour at", strength: "Colour strength",
   show_ac: "Show where the AC is running", show_trend: "Show rising and falling arrows",
@@ -1430,6 +1550,8 @@ const box = (extra) => ({ number: { mode: "box", step: 1, ...extra } });
 const sensorPick = (device_class, multiple) => ({ entity: { multiple, filter: [{ domain: "sensor", device_class }] } });
 const PLAN_SCHEMA = [
   { name: "title", selector: { text: {} } },
+  { name: "view", selector: { select: { mode: "dropdown", options: [
+    { value: "plan", label: "Floor plan" }, { value: "both", label: "Floor plan with 24-hour bars" }, { value: "bars", label: "24-hour bars only" }] } } },
   { name: "text_size", selector: { select: { mode: "dropdown", options: [
     { value: "medium", label: "Standard" }, { value: "large", label: "Large" }, { value: "extra_large", label: "Extra large" }] } } },
   { name: "outside", selector: sensorPick("temperature", false) },
@@ -1449,7 +1571,8 @@ const PLAN_SCHEMA = [
     ] },
     { name: "stale_minutes", selector: box({ min: 0, unit_of_measurement: "min" }) },
     { name: "tap", selector: { select: { mode: "dropdown", options: [
-      { value: "climate", label: "Its AC (hold for the sensor)" }, { value: "sensor", label: "Its sensor" }] } } },
+      { value: "auto", label: "Where its reading comes from (sensor or AC)" },
+      { value: "sensor", label: "Always its sensor" }, { value: "climate", label: "Always its AC" }] } } },
   ] },
 ];
 const roomSchema = (acs) => [
