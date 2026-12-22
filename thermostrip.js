@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.10.0";
+const VERSION = "1.11.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1250,8 +1250,8 @@ class ThermostripFloorplan extends HTMLElement {
       { name: "Living", rect: [0, 0, 200, 150] }, { name: "Kitchen", rect: [200, 0, 150, 150] }] }] };
   }
   setConfig(config) {
-    if (!Array.isArray(config?.levels)) throw new Error("Add levels, each with rooms");
-    this._config = { min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120, trend_minutes: 30, trend_threshold: 0.3, view: "plan", ...config };
+    if (!Array.isArray(config?.levels)) throw new Error("Add floors under levels, each with rooms");
+    this._config = { min: 18, max: 34, scale: "fixed", scale_margin: 5, humidity_min: 20, humidity_max: 70, stale_minutes: 120, trend_minutes: 30, trend_threshold: 0.3, view: "plan", ...config };
     // Rooms used only for the bars need no position.
     this._config.levels = config.levels.map((l) => ({ ...l, rooms: (l.rooms || []).map((r) => (r.rect ? r : { ...r, rect: [0, 0, 150, 150] })) }));
     this._mode = this._mode || "temp";
@@ -1322,12 +1322,26 @@ class ThermostripFloorplan extends HTMLElement {
       this._render();
     } catch (e) { /* history unavailable: dots only */ }
   }
+  // Ends of the colour scale: fixed, or a margin either side of the coldest and hottest rooms.
+  _scale(hum) {
+    const c = this._config, fixed = hum ? [c.humidity_min, c.humidity_max] : [c.min, c.max];
+    if (c.scale !== "auto") return fixed;
+    const now = this._rooms().map((r) => this._read(hum ? r.humidity : r.entity))
+      .filter(({ v, st }) => Number.isFinite(v) && !(c.stale_minutes && Date.now() - new Date(st.last_updated).getTime() > c.stale_minutes * 60000))
+      .map(({ v }) => v);
+    if (!now.length) return fixed;
+    const by = Math.max(1, num(c.scale_margin) || 5);
+    // Whole degrees, so the ends don't flicker with every small change.
+    const lo = Math.floor(Math.min(...now) - by), hi = Math.ceil(Math.max(...now) + by);
+    return hum ? [Math.max(0, lo), Math.min(100, hi)] : [lo, hi];
+  }
   _barRows() {
     const c = this._config;
     const row = (name, attrs, cls = "") => `<div class="rb${cls}" ${attrs} role="button" tabindex="0"><span class="rn"><span class="n">${esc(name)}</span><span class="rac"></span></span>
       <span class="l24"><span></span></span><span class="t"><span class="rng"></span><span class="dot"></span></span><span class="h24"><span></span></span><span class="cur"></span></div>`;
-    return c.levels.map((l, li) => l.rooms.map((r, ri) => (r.entity || r.humidity ? row(r.name, `data-l="${li}" data-r="${ri}"`) : "")).join("")).join("")
-      + (c.outside || c.outside_humidity ? row("Outside", "data-out", " outside") : "");
+    return c.levels.map((l, li) => (l.bars === false ? "" : (c.bars_group && l.name ? `<div class="bg" data-g="${li}">${esc(l.name)}</div>` : "")
+      + l.rooms.map((r, ri) => ((r.entity || r.humidity) && r.bars !== false ? row(r.name, `data-l="${li}" data-r="${ri}"`) : "")).join(""))).join("")
+      + (c.bars_outside !== false && (c.outside || c.outside_humidity) ? row("Outside", "data-out", " outside") : "");
   }
   _bars(hum, lo, hi, stops, unit) {
     const c = this._config;
@@ -1341,15 +1355,25 @@ class ThermostripFloorplan extends HTMLElement {
       const stale = !!(live && c.stale_minutes && Date.now() - new Date(st.last_updated).getTime() > c.stale_minutes * 60000);
       const a = Math.min(day?.lo ?? Infinity, live ? v : Infinity), b = Math.max(day?.hi ?? -Infinity, live ? v : -Infinity);
       el.hidden = !src;
-      if (src) rows.push({ el, r, out, id, v, live, stale, day, a, b });
+      if (src) rows.push({ el, r, out, id, v, live, stale, day, a, b, level: out ? Infinity : Number(el.dataset.l), room: Number(el.dataset.r) });
     }
     // The plan's colour scale, stretched when a reading falls outside it.
     const x0 = Math.min(lo, ...rows.map((x) => Math.floor(x.a))), x1 = Math.max(hi, ...rows.map((x) => Math.ceil(x.b)));
     const pct = (v) => ((v - x0) / (x1 - x0)) * 100;
     const colour = (v) => stopColour(stops, (v - lo) / (hi - lo));
-    // Hottest first, then rooms with old or no readings, with outside at the bottom.
-    const rank = (x) => (x.out ? 3 : !x.live ? 2 : x.stale ? 1 : 0);
-    rows.sort((p, q) => rank(p) - rank(q) || q.v - p.v || 0).forEach((x, i) => {
+    // Hottest or coolest first, then rooms with old or no readings; or the order they're listed in. Outside is always last.
+    const rank = (x) => (!x.live ? 2 : x.stale ? 1 : 0);
+    const manual = c.bars_sort === "manual", up = c.bars_sort === "coolest" ? -1 : 1;
+    const heads = [...this.shadowRoot.querySelectorAll(".bg")];
+    const sorted = rows.sort((p, q) => p.out - q.out || (c.bars_group || manual ? p.level - q.level || 0 : 0)
+      || (manual ? p.room - q.room : rank(p) - rank(q) || (q.v - p.v) * up) || 0);
+    for (const g of heads) {
+      const first = sorted.findIndex((x) => x.level === Number(g.dataset.g));
+      g.hidden = first < 0;
+      // The same place as the level's first row; headings come before rows in the page, so they stay above it.
+      g.style.order = first;
+    }
+    sorted.forEach((x, i) => {
       const { el, r, a, b, v, live, day } = x;
       el.style.order = i;
       el.classList.toggle("stale", x.stale || !live);
@@ -1463,6 +1487,7 @@ class ThermostripFloorplan extends HTMLElement {
         .l24 { text-align: right; }
         .cur { font-weight: 600; text-align: right; white-space: nowrap; }
         .rb.stale .t, .rb.stale .cur { opacity: 0.4; }
+        .bg { font-size: 13px; font-weight: 600; color: var(--secondary-text-color); padding: 0 2px; margin: 10px 0 2px; }
         .rb.outside { margin-top: 4px; border-top: 1px solid var(--divider-color, rgba(128,128,128,0.25)); border-radius: 0; }
         .ax { order: 999; padding: 0 2px; }
         .ax .t { grid-column: 3; background: none; height: auto; display: flex; justify-content: space-between; font-size: 11px; color: var(--secondary-text-color); }
@@ -1517,7 +1542,7 @@ class ThermostripFloorplan extends HTMLElement {
       });
     }
     const hum = this._mode === "hum" && hasHum;
-    const lo = hum ? c.humidity_min : c.min, hi = hum ? c.humidity_max : c.max, stops = hum ? HUM_STOPS : HEAT_STOPS;
+    const [lo, hi] = this._scale(hum), stops = hum ? HUM_STOPS : HEAT_STOPS;
     const unit = hum ? "%" : "°";
     this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.m === (hum ? "hum" : "temp")));
     this.shadowRoot.querySelector(".lo").textContent = `${lo}${unit}`;
@@ -1559,35 +1584,46 @@ class ThermostripFloorplan extends HTMLElement {
   }
 }
 // ---------------------------------------------------------------- floor plan editor
-const PLAN_DEFAULTS = { view: "plan", text_size: "medium", min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120,
+const PLAN_DEFAULTS = { view: "plan", bars_sort: "hottest", bars_group: false, bars_outside: true, text_size: "medium", scale: "fixed", scale_margin: 5, min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120,
   trend_minutes: 30, trend_threshold: 0.3, show_trend: true, show_ac: true, tap: "auto", strength: 55 };
 const PLAN_LABELS = {
-  title: "Title", view: "Show", text_size: "Text size", min: "Coldest colour at", max: "Hottest colour at",
+  title: "Title", view: "Show", bars_sort: "Order of the bars", bars_group: "Group the bars by floor, with headings", bars_outside: "Include outside in the bars", text_size: "Text size", scale: "Colour scale", scale_margin: "Margin past the coldest and hottest areas", min: "Scale starts at", max: "Scale ends at",
   outside: "Outside temperature", outside_humidity: "Outside humidity",
-  humidity_min: "Driest colour at", humidity_max: "Most humid colour at", strength: "Colour strength",
+  humidity_min: "Humidity scale starts at", humidity_max: "Humidity scale ends at", strength: "Colour strength",
   show_ac: "Show where the AC is running", show_trend: "Show rising and falling arrows",
   trend_minutes: "Arrow compares with this long ago", trend_threshold: "Smallest change that shows an arrow",
-  stale_minutes: "Fade a reading after this long without an update", tap: "Tapping a room opens",
+  stale_minutes: "Fade a reading after this long without an update", tap: "Tapping an area opens",
   name: "Name", entity: "Temperature (the first one with a reading is used)", humidity: "Humidity",
-  hottest: "Can be marked as the hottest room", x: "Left", y: "Top", w: "Width", h: "Height",
+  hottest: "Can be marked as the hottest area", x: "Left", y: "Top", w: "Width", h: "Height",
 };
 const box = (extra) => ({ number: { mode: "box", step: 1, ...extra } });
 const sensorPick = (device_class, multiple) => ({ entity: { multiple, filter: [{ domain: "sensor", device_class }] } });
-const PLAN_SCHEMA = [
-  { name: "title", selector: { text: {} } },
-  { name: "view", selector: { select: { mode: "dropdown", options: [
-    { value: "plan", label: "Floor plan" }, { value: "both", label: "Floor plan with 24-hour bars" }, { value: "bars", label: "24-hour bars only" }] } } },
-  { name: "text_size", selector: { select: { mode: "dropdown", options: [
-    { value: "medium", label: "Standard" }, { value: "large", label: "Large" }, { value: "extra_large", label: "Extra large" }] } } },
-  { name: "outside", selector: sensorPick("temperature", false) },
-  { name: "outside_humidity", selector: sensorPick("humidity", false) },
-  { type: "expandable", name: "", flatten: true, title: "Colours, arrows and tapping", schema: [
-    { type: "grid", name: "", schema: [
-      { name: "min", selector: box({ unit_of_measurement: "°" }) }, { name: "max", selector: box({ unit_of_measurement: "°" }) },
-      { name: "humidity_min", selector: box({ min: 0, max: 100, unit_of_measurement: "%" }) },
-      { name: "humidity_max", selector: box({ min: 0, max: 100, unit_of_measurement: "%" }) },
-    ] },
+const section = (title, schema) => ({ type: "expandable", name: "", flatten: true, title, schema });
+const planSchema = (bars, auto) => [
+  { type: "grid", name: "", schema: [
+    { name: "title", selector: { text: {} } },
+    { name: "view", selector: { select: { mode: "dropdown", options: [
+      { value: "plan", label: "Floor plan" }, { value: "both", label: "Floor plan with 24-hour bars" }, { value: "bars", label: "24-hour bars only" }] } } },
+  ] },
+  section("Text and colours", [
+    { name: "text_size", selector: { select: { mode: "dropdown", options: [
+      { value: "medium", label: "Standard" }, { value: "large", label: "Large" }, { value: "extra_large", label: "Extra large" }] } } },
+    { name: "scale", selector: { select: { mode: "dropdown", options: [
+      { value: "fixed", label: "Fixed" }, { value: "auto", label: "Follows the coldest and hottest areas" }] } } },
+    ...(auto ? [{ name: "scale_margin", selector: box({ min: 1, max: 30, unit_of_measurement: "°" }) }] : [
+      { type: "grid", name: "", schema: [
+        { name: "min", selector: box({ unit_of_measurement: "°" }) }, { name: "max", selector: box({ unit_of_measurement: "°" }) },
+        { name: "humidity_min", selector: box({ min: 0, max: 100, unit_of_measurement: "%" }) },
+        { name: "humidity_max", selector: box({ min: 0, max: 100, unit_of_measurement: "%" }) },
+      ] },
+    ]),
     { name: "strength", selector: { number: { mode: "slider", min: 10, max: 100, step: 5, unit_of_measurement: "%" } } },
+  ]),
+  section("Outside sensors", [
+    { name: "outside", selector: sensorPick("temperature", false) },
+    { name: "outside_humidity", selector: sensorPick("humidity", false) },
+  ]),
+  section("Arrows, AC and tapping", [
     { name: "show_ac", selector: { boolean: {} } },
     { name: "show_trend", selector: { boolean: {} } },
     { type: "grid", name: "", schema: [
@@ -1598,25 +1634,33 @@ const PLAN_SCHEMA = [
     { name: "tap", selector: { select: { mode: "dropdown", options: [
       { value: "auto", label: "Where its reading comes from (sensor or AC)" },
       { value: "sensor", label: "Always its sensor" }, { value: "climate", label: "Always its AC" }] } } },
-  ] },
+  ]),
+  ...(bars ? [section("24-hour bars", [
+    { name: "bars_sort", selector: { select: { mode: "dropdown", options: [
+      { value: "hottest", label: "Hottest or most humid first" }, { value: "coolest", label: "Coolest or driest first" },
+      { value: "manual", label: "My order (set in the area list)" }] } } },
+    { name: "bars_group", selector: { boolean: {} } },
+    { name: "bars_outside", selector: { boolean: {} } },
+  ])] : []),
 ];
-const roomSchema = (acs) => [
+const roomSchema = (acs, bars) => [
   { name: "name", selector: { text: {} } },
   { name: "entity", selector: sensorPick("temperature", true) },
   { name: "humidity", selector: sensorPick("humidity", true) },
   // One row per AC, and an empty one for adding another.
-  ...Array.from({ length: acs + 1 }, (_, i) => ({ type: "grid", name: "", schema: [
+  section(acs > 1 ? `AC (${acs})` : "AC", Array.from({ length: acs + 1 }, (_, i) => ({ type: "grid", name: "", schema: [
     { name: `ac_${i}`, hint: i ? "Another AC" : "AC", selector: { entity: { filter: [{ domain: "climate" }] } } },
     { name: `zone_${i}`, hint: "Only while this zone is on", selector: { entity: { filter: [{ domain: ["switch", "input_boolean", "binary_sensor"] }] } } },
-  ] })),
-  { type: "grid", name: "", schema: [
+  ] }))),
+  section("Exact position and size", [{ type: "grid", name: "", schema: [
     { name: "x", selector: box() }, { name: "y", selector: box() },
     { name: "w", selector: box({ min: 1 }) }, { name: "h", selector: box({ min: 1 }) },
-  ] },
+  ] }]),
   { name: "hottest", selector: { boolean: {} } },
+  ...(bars ? [{ name: "bars", hint: "Include in the bars", selector: { boolean: {} } }] : []),
 ];
 const roomToForm = (r) => {
-  const d = { name: r.name || "", entity: [].concat(r.entity || []), humidity: [].concat(r.humidity || []), hottest: r.hottest !== false };
+  const d = { name: r.name || "", entity: [].concat(r.entity || []), humidity: [].concat(r.humidity || []), hottest: r.hottest !== false, bars: r.bars !== false };
   [d.x, d.y, d.w, d.h] = r.rect || [0, 0, 150, 150];
   [].concat(r.climate || []).forEach((e, i) => {
     d[`ac_${i}`] = typeof e === "string" ? e : e.entity;
@@ -1645,7 +1689,7 @@ const formToRoom = (d, old) => {
     const v = num(d[k]);
     return Number.isFinite(v) && (i < 2 || v >= 1) ? v : rect[i];
   });
-  if (d.hottest === false) r.hottest = false; else delete r.hottest;
+  for (const k of ["hottest", "bars"]) if (d[k] === false) r[k] = false; else delete r[k];
   return r;
 };
 
@@ -1664,7 +1708,7 @@ const roomFromArea = (h, id) => {
     return here.filter((e) => e.entity_id.startsWith("sensor.") && h.states[e.entity_id].attributes?.device_class === kind)
       .sort((a, b) => rank(a) - rank(b))[0]?.entity_id;
   };
-  const room = { name: area.name || "New room" }, entity = pick("temperature"), humidity = pick("humidity");
+  const room = { name: area.name || "New area" }, entity = pick("temperature"), humidity = pick("humidity");
   if (entity) room.entity = entity;
   if (humidity) room.humidity = humidity;
   if (acs.length) room.climate = acs.map((e) => e.entity_id);
@@ -1690,6 +1734,7 @@ class ThermostripFloorplanEditor extends HTMLElement {
   connectedCallback() {
     this._size = new ResizeObserver(() => this._drawAll());
     this._size.observe(this);
+    this._drawAll();
   }
   disconnectedCallback() { this._size?.disconnect(); }
   _save(config, undoing) {
@@ -1716,11 +1761,15 @@ class ThermostripFloorplanEditor extends HTMLElement {
     this._savedAt = 0;
     this._stale = true;
     this._drag = null;
+    // Go to the floor that changes, so the step is visible.
+    const now = this._config.levels || [], then = last.levels || [];
+    const at = then.findIndex((l, i) => JSON.stringify(l) !== JSON.stringify(now[i]));
+    if (at >= 0) this._floor = at;
     this._save(last, true);
   }
   _add(li, room) {
     const at = this._config.levels[li].rooms?.length || 0;
-    this._open = this._sel = `${li}.${at}`;
+    this._open = this._sel = this._top = `${li}.${at}`;
     this._edit((ls) => {
       // New rooms start under the others on this level.
       const rs = ls[li].rooms.map(rectOf);
@@ -1733,13 +1782,15 @@ class ThermostripFloorplanEditor extends HTMLElement {
   _select(li, ri, open) {
     this._sel = `${li}.${ri}`;
     if (open) {
-      this._open = this._sel;
-      for (const e of this._roomEls) {
-        const on = e.li === li && e.ri === ri;
-        e.d.open = on;
-        if (on) requestAnimationFrame(() => e.d.scrollIntoView({ block: "nearest", behavior: "smooth" }));
-      }
+      // Its settings show right under the plan, so nothing has to scroll.
+      this._open = this._top = this._sel;
+      for (const e of this._roomEls) if (e.li === li) e.d.open = e.ri === ri;
     }
+    this._render();
+  }
+  // Shows one floor at a time.
+  _show(li) {
+    this._floor = li;
     this._render();
   }
   _drawAll() { (this._plans || []).forEach((_, li) => this._draw(li)); }
@@ -1748,7 +1799,9 @@ class ThermostripFloorplanEditor extends HTMLElement {
     if (!svg || this._drag) return;
     svg.style.display = rooms.length ? "" : "none";
     if (!rooms.length) return;
-    const rs = rooms.map(rectOf), width = svg.clientWidth || 400;
+    const rs = rooms.map(rectOf), width = svg.clientWidth;
+    // Not on screen: drawn when its floor is shown.
+    if (!width) return;
     const key = JSON.stringify([rooms.map((r) => [r.name, r.rect]), this._sel, width]);
     if (svg._key === key) return;
     svg._key = key;
@@ -1761,7 +1814,7 @@ class ThermostripFloorplanEditor extends HTMLElement {
     // The selected room is drawn last, so its handles are never covered.
     const order = rooms.map((_, i) => i).sort((a, b) => (this._sel === `${li}.${a}`) - (this._sel === `${li}.${b}`));
     svg.innerHTML = order.map((ri) => {
-      const [x, y, rw, rh] = rs[ri], on = this._sel === `${li}.${ri}`, name = rooms[ri].name || "Unnamed room";
+      const [x, y, rw, rh] = rs[ri], on = this._sel === `${li}.${ri}`, name = rooms[ri].name || "Unnamed area";
       const fs = Math.min(15 * px, rh * 0.6, (rw * 0.9) / (name.length * 0.56));
       const corners = on ? [[0, 0], [1, 0], [0, 1], [1, 1]].map(([cx, cy]) =>
         `<g class="hd" data-c="${cx}${cy}" style="cursor:${cx === cy ? "nwse" : "nesw"}-resize"><circle class="hit" r="${16 * px}"/><circle class="knob" r="${6 * px}"/></g>`).join("") : "";
@@ -1842,7 +1895,7 @@ class ThermostripFloorplanEditor extends HTMLElement {
         this._sel = `${li}.${ri}`;
         setRect(ri, e.shiftKey ? [x, y, Math.max(MIN_ROOM, w + by[0]), Math.max(MIN_ROOM, h + by[1])] : [x + by[0], y + by[1], w, h]);
       }
-      svg.querySelector(`[data-r="${ri}"]`)?.focus();
+      svg.querySelector(`[data-r="${ri}"]`)?.focus({ preventScroll: true });
     });
     return svg;
   }
@@ -1865,8 +1918,13 @@ class ThermostripFloorplanEditor extends HTMLElement {
   _build() {
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
     this.shadowRoot.innerHTML = `<style>
-      .lv { margin-top: 20px; }
-      .lh { display: flex; align-items: flex-end; gap: 8px; margin-bottom: 8px; }
+      [hidden] { display: none !important; }
+      .lv { display: flex; flex-direction: column; }
+      /* A room tapped on the plan opens straight under it. The others are in the room list. */
+      .hint, .plan { order: -2; }
+      details.top { order: -1; border-color: var(--primary-color); }
+      .lv:not(.list) details:not(.top) { display: none; }
+      .lh { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }
       .lh ha-form { flex: 1; }
       details { border: 1px solid var(--divider-color, rgba(128,128,128,0.3)); border-radius: 10px; margin-bottom: 8px; }
       summary { display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 14px; cursor: pointer; list-style: none; }
@@ -1876,8 +1934,11 @@ class ThermostripFloorplanEditor extends HTMLElement {
       button { border: 0; border-radius: 8px; padding: 8px 12px; font: inherit; font-size: 14px; cursor: pointer;
         color: var(--primary-text-color); background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.08); }
       button:disabled { opacity: 0.35; cursor: default; }
-      .tools { display: flex; align-items: center; gap: 12px; margin-top: 20px; }
-      .tools span { flex: 1; font-size: 13px; color: var(--secondary-text-color); }
+      .tools { display: flex; align-items: flex-start; gap: 12px; margin: 20px 0 8px; }
+      .tabs { flex: 1; display: flex; flex-wrap: wrap; gap: 6px; }
+      button[aria-pressed="true"] { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+      .hint { font-size: 13px; color: var(--secondary-text-color); margin: 0 2px 8px; }
+      .more { display: flex; gap: 8px; margin: 8px 0; }
       .plan { display: block; width: 100%; height: auto; max-height: ${CANVAS_MAX}px; margin-bottom: 8px; border-radius: 10px;
         background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.04); user-select: none; -webkit-user-select: none; }
       .rm { cursor: move; outline: none; }
@@ -1913,25 +1974,46 @@ class ThermostripFloorplanEditor extends HTMLElement {
     this._drag = null;
     const tools = document.createElement("div");
     tools.className = "tools";
-    this._hint = document.createElement("span");
+    const tabs = document.createElement("div");
+    tabs.className = "tabs";
     this._undoButton = this._button("Undo", "Undo the last change", () => this._undoLast());
-    tools.append(this._hint, this._undoButton);
+    tools.append(tabs, this._undoButton);
     body.appendChild(tools);
+    const plan = this._config.view !== "bars";
+    this._floors = [];
     levels.forEach((lv, li) => {
       const wrap = document.createElement("div");
       wrap.className = "lv";
       const head = document.createElement("div");
       head.className = "lh";
-      const lf = this._form((v) => this._edit((ls) => { ls[li].name = v.name || ""; }));
+      const lf = this._form((v) => this._edit((ls) => { ls[li].name = v.name || ""; if (v.bars === false) ls[li].bars = false; else delete ls[li].bars; }));
       this._levelForms.push(lf);
-      head.append(lf, this._button("Remove level", `Remove ${lv.name || "level"} and its rooms`, () => {
-        if ((lv.rooms || []).length && !confirm(`Remove ${lv.name || "this level"} and its rooms?`)) return;
-        this._open = this._sel = null;
+      head.append(lf, this._button("Remove floor", `Remove ${lv.name || "floor"} and its areas`, () => {
+        if ((lv.rooms || []).length && !confirm(`Remove ${lv.name || "this floor"} and its areas?`)) return;
+        this._open = this._sel = this._top = null;
         this._stale = true;
         this._edit((ls) => ls.splice(li, 1));
       }, levels.length < 2));
-      wrap.appendChild(head);
-      if (this._config.view !== "bars") wrap.appendChild(this._plans[li] = this._plan(li));
+      const tab = this._button("", "Show this floor", () => this._show(li));
+      tabs.appendChild(tab);
+      const listButton = this._button("", "Show or hide the area list", () => { this._list = !this._list; this._render(); });
+      const setButton = this._button("Floor settings", "Show or hide the floor's name and other settings", () => { this._setup = !this._setup; this._render(); });
+      this._floors.push({ wrap, tab, head, listButton, setButton });
+      if (plan) {
+        const hint = document.createElement("div");
+        hint.className = "hint";
+        hint.textContent = "Drag an area to move it, or its corners to resize it. Tap it for its settings.";
+        wrap.append(hint, this._plans[li] = this._plan(li));
+      }
+      const adds = document.createElement("div");
+      adds.className = "adds";
+      const area = this._form((v) => { this._typing = false; if (v.area) this._add(li, roomFromArea(this._hass, v.area)); });
+      this._areaForms.push(area);
+      adds.append(area, this._button("Add empty area", "Add an empty area", () => this._add(li, { name: "New area" })));
+      const more = document.createElement("div");
+      more.className = "more";
+      more.append(listButton, setButton);
+      wrap.append(adds, more, head);
       const rooms = lv.rooms || [];
       rooms.forEach((room, ri) => {
         const d = document.createElement("details");
@@ -1939,10 +2021,10 @@ class ThermostripFloorplanEditor extends HTMLElement {
         const sum = document.createElement("summary");
         const nm = document.createElement("span");
         nm.className = "nm";
-        const move = (to) => { this._open = this._sel = null; this._stale = true; this._edit((ls) => ls[li].rooms.splice(to, 0, ls[li].rooms.splice(ri, 1)[0])); };
+        const move = (to) => { this._open = this._sel = this._top = null; this._stale = true; this._edit((ls) => ls[li].rooms.splice(to, 0, ls[li].rooms.splice(ri, 1)[0])); };
         sum.append(nm, this._button("↑", "Move up", () => move(ri - 1), !ri),
           this._button("↓", "Move down", () => move(ri + 1), ri === rooms.length - 1),
-          this._button("Remove", "Remove room", () => { this._open = this._sel = null; this._edit((ls) => ls[li].rooms.splice(ri, 1)); }));
+          this._button("Remove", "Remove area", () => { this._open = this._sel = this._top = null; this._edit((ls) => ls[li].rooms.splice(ri, 1)); }));
         const form = this._form((v) => this._edit((ls) => { ls[li].rooms[ri] = formToRoom(v, ls[li].rooms[ri]); }));
         // Rooms are filled in when first opened; a big house has a lot of pickers.
         d.addEventListener("toggle", () => {
@@ -1954,21 +2036,14 @@ class ThermostripFloorplanEditor extends HTMLElement {
         wrap.appendChild(d);
         this._roomEls.push({ li, ri, d, nm, form });
       });
-      const adds = document.createElement("div");
-      adds.className = "adds";
-      const area = this._form((v) => { this._typing = false; if (v.area) this._add(li, roomFromArea(this._hass, v.area)); });
-      this._areaForms.push(area);
-      adds.append(area, this._button("Add empty room", "Add an empty room", () => this._add(li, { name: "New room" })));
-      wrap.appendChild(adds);
       body.appendChild(wrap);
     });
-    const add = document.createElement("div");
-    add.className = "lv";
-    add.appendChild(this._button("Add level", "Add a level", () => {
-      this._open = this._sel = null;
-      this._edit((ls) => ls.push({ name: "New level", rooms: [{ name: "New room", rect: [0, 0, 150, 150] }] }));
+    tabs.appendChild(this._button("+ Floor", "Add a floor", () => {
+      this._open = this._sel = this._top = null;
+      this._floor = levels.length;
+      this._setup = true;
+      this._edit((ls) => ls.push({ name: "New floor", rooms: [{ name: "New area", rect: [0, 0, 150, 150] }] }));
     }));
-    body.appendChild(add);
   }
   _render() {
     const c = this._config, h = this._hass;
@@ -1989,16 +2064,34 @@ class ThermostripFloorplanEditor extends HTMLElement {
       if (f._data !== dk) { f._data = dk; f.data = data; }
     };
     const { levels: _l, type: _t, ...general } = c;
-    fill(this._general, PLAN_SCHEMA, { ...PLAN_DEFAULTS, ...general });
-    this._levelForms.forEach((f, i) => fill(f, [{ name: "name", hint: "Level", selector: { text: {} } }], { name: levels[i].name || "" }));
-    this._areaForms.forEach((f) => fill(f, [{ name: "area", hint: "Add a room from an area", selector: { area: {} } }], {}));
+    const bars = !!c.view && c.view !== "plan";
+    fill(this._general, planSchema(bars, c.scale === "auto"), { ...PLAN_DEFAULTS, ...general });
+    this._levelForms.forEach((f, i) => fill(f, [{ name: "name", hint: "Floor", selector: { text: {} } },
+      ...(bars ? [{ name: "bars", hint: "Include this floor in the bars", selector: { boolean: {} } }] : [])],
+      { name: levels[i].name || "", bars: levels[i].bars !== false }));
+    this._areaForms.forEach((f) => fill(f, [{ name: "area", hint: "Add an area", selector: { area: {} } }], {}));
     this._undoButton.disabled = !this._undo?.length;
-    this._hint.textContent = c.view === "bars" ? "" : "Drag a room to move it, or its corners to resize it. Tap it for its settings.";
+    this._floor = Math.max(0, Math.min(this._floor || 0, levels.length - 1));
+    this._floors.forEach((f, i) => {
+      const rooms = (levels[i].rooms || []).length, noPlan = c.view === "bars", list = noPlan || !!this._list;
+      f.wrap.hidden = i !== this._floor;
+      f.wrap.classList.toggle("list", list);
+      f.tab.textContent = levels[i].name || "Unnamed floor";
+      f.tab.setAttribute("aria-label", f.tab.textContent);
+      f.tab.setAttribute("aria-pressed", i === this._floor);
+      f.listButton.hidden = noPlan;
+      f.listButton.textContent = `Area list (${rooms})`;
+      f.listButton.setAttribute("aria-label", `Area list, ${rooms} areas`);
+      f.listButton.setAttribute("aria-pressed", list);
+      f.setButton.setAttribute("aria-pressed", !!this._setup);
+      f.head.hidden = !this._setup;
+    });
     this._drawAll();
     for (const { li, ri, d, nm, form } of this._roomEls) {
       const room = levels[li].rooms[ri];
-      nm.textContent = room.name || "Unnamed room";
-      if (d.open) fill(form, roomSchema([].concat(room.climate || []).length), roomToForm(room));
+      nm.textContent = room.name || "Unnamed area";
+      d.classList.toggle("top", d.open && this._top === `${li}.${ri}`);
+      if (d.open) fill(form, roomSchema([].concat(room.climate || []).length, bars), roomToForm(room));
     }
   }
 }

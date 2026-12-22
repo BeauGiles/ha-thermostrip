@@ -39,7 +39,7 @@ Each part (`header`, `status`, `slider`, `modes`, `fan`, `zones`) takes `show: f
 
 ### Width
 
-The cards adapt to the space they get. At double width the climate card puts modes and fan speeds on one row, and the floor plan puts its 24-hour bars beside the plan. On a phone the floor plan's levels stack.
+The cards adapt to the space they get. At double width the climate card puts modes and fan speeds on one row, and the floor plan puts its 24-hour bars beside the plan. On a phone the floor plan's floors stack.
 
 In a sections view a card is only as wide as its section, so set the section's width to 2 columns (edit the section, **Width**) and the card's to full. Home Assistant drops it back to one column on small screens.
 
@@ -182,7 +182,7 @@ MIT
 
 ## Floor plan heat map
 
-`custom:thermostrip-floorplan` draws each room as a rectangle, tinted from blue to red by its temperature, marks the hottest room and shows outside for comparison. Tap a room for its history. Trace `rect: [x, y, width, height]` off your floor plan in any units (pixels of the plan image work well); all levels share one scale.
+`custom:thermostrip-floorplan` draws each room as a rectangle, tinted from blue to red by its temperature, marks the hottest room and shows outside for comparison. Tap a room for its history. Trace `rect: [x, y, width, height]` off your floor plan in any units (pixels of the plan image work well); all floors share one scale. The editor uses Home Assistant's words: each entry under `levels` is a floor, and each of its `rooms` is an area.
 
 ```yaml
 type: custom:thermostrip-floorplan
@@ -211,21 +211,29 @@ levels:
 
 Everything can be set in the visual editor, and the preview updates as you go:
 
-- **Move and resize**: drag a room to move it, or select it and drag a corner. Edges snap to the other rooms on that level. On a phone, tap a room first, then drag it. With a keyboard, use the arrow keys, and Shift with them to resize.
-- **Edit a room**: tap it on the plan to open its settings, including exact position numbers.
-- **Add a room**: pick a Home Assistant area to fill in the name, temperature and humidity sensors and any AC in that area, or start with an empty room.
+- **Move and resize**: drag an area to move it, or select it and drag a corner. Edges snap to the other areas on that floor. On a phone, tap an area first, then drag it. With a keyboard, use the arrow keys, and Shift with them to resize.
+- **Edit an area**: tap it on the plan to open its settings right underneath, including exact position numbers.
+- **Add an area**: pick one from Home Assistant to fill in its name, temperature and humidity sensors and any AC in it, or start with an empty one.
+- **Floors**: each floor has its own tab. **Floor settings** has its name, and **Area list** shows every area on it for reordering or removing.
 - **Undo** steps back through your changes.
 
 More floor plan options:
 
 | Option | Default | What it does |
 |---|---|---|
-| `view` | `plan` | `both` adds a bar for each room under the plan, hottest first: its low and high over the last 24 hours, with a marker for now. `bars` shows only the bars, and rooms then need no `rect` |
+| `view` | `plan` | `both` adds a bar for each room: its low and high over the last 24 hours, with a marker for now. `bars` shows only the bars, and rooms then need no `rect` |
+| `bars_sort` | `hottest` | Order of the bars: `hottest`, `coolest`, or `manual` for the order the rooms are listed in. Outside is always last |
+| `bars_group` | `false` | Groups the bars by floor, under the floor's name |
+| `bars_outside` | `true` | `false` leaves outside out of the bars |
+| floor or room `bars` | `true` | `false` leaves that floor or room out of the bars, but keeps it on the plan |
 | `text_size` | `medium` | Room names and readings: `medium`, `large` or `extra_large`. Bigger text shrinks to fit small rooms, and long names wrap |
 | room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
 | room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |
 | `outside_humidity` | | Outside humidity for the humidity view |
+| `min`, `max` | `18`, `34` | Temperature colour scale |
 | `humidity_min`, `humidity_max` | `20`, `70` | Humidity colour scale |
+| `scale` | `fixed` | `auto` moves both scales with the house: from `scale_margin` below the coldest room to `scale_margin` above the hottest, in whole degrees. The same temperature can then change colour during the day |
+| `scale_margin` | `5` | Margin at each end when `scale` is `auto`, in degrees or % |
 | `show_trend` | `true` | ↑ or ↓ when a reading has moved `trend_threshold` (0.3) over `trend_minutes` (30) |
 | `stale_minutes` | `120` | Fade a reading that hasn't updated for this long, and show its age |
 | `show_ac` | `true` | AC markers |
