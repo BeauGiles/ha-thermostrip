@@ -35,6 +35,8 @@ zones:
   zones: [switch.zone_downstairs, switch.zone_upstairs]
 ```
 
+Pressed buttons are outlined until the unit confirms the change, and the status line says what is being set. If the change fails, or nothing comes back within 30 seconds, the button is marked in red and the card goes back to what the unit reports.
+
 Each part (`header`, `status`, `slider`, `modes`, `fan`, `zones`) takes `show: false` to leave it out, plus the same options as the matching tile feature below.
 
 ### Width

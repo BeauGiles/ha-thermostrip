@@ -7,7 +7,7 @@
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.11.0";
+const VERSION = "1.12.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -60,14 +60,55 @@ const BASE_CSS = `
   @keyframes drip { 0%,100% { transform: translateY(0) } 50% { transform: translateY(2px) } }
   @keyframes breathe { 0%,100% { opacity: 1 } 50% { opacity: 0.55 } }
   @keyframes pop { 0% { transform: scale(0.92) } 60% { transform: scale(1.04) } 100% { transform: scale(1) } }
-  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+  @keyframes sweep { from { background-position: -160% 0; } to { background-position: 260% 0; } }
+  @media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
 `;
 
 const rgbCss = (v, fallback) => Array.isArray(v) ? `rgb(${v.join(",")})` : (v || fallback);
 const SIZE_FIELD = { name: "size", selector: { select: { mode: "dropdown", options: [
   { value: "small", label: "Small" }, { value: "medium", label: "Medium" }, { value: "large", label: "Large" }] } } };
 
+// ---------------------------------------------------------------- pending presses
+// What has been asked for but not yet reported back, per climate entity and kind (mode, fan, temp,
+// zone:<id>). Shared, so every part of the card (and a second card for the same unit) agrees.
+const PENDING = new Map();
+const PENDING_VIEWS = new Set();
+const PENDING_WAIT = 30000; // then give up and show what the unit really reports
+const PENDING_FAIL = 4000;  // how long a failed press stays marked
+const pendingChanged = () => { for (const v of [...PENDING_VIEWS]) v._render(); };
+// The entries still waiting for an entity; ones the unit has caught up with are dropped.
+const pendingFor = (id, hass) => {
+  const all = PENDING.get(id);
+  if (!all) return {};
+  for (const [kind, p] of Object.entries(all)) if (hass && p.done(hass.states)) { clearTimeout(p.timer); delete all[kind]; }
+  return all;
+};
+// Runs a service call and marks it as waiting until done(states) is true, it fails, or it times out.
+const press = (hass, id, kind, { value, label, done, call }) => {
+  if (!PENDING.has(id)) PENDING.set(id, {});
+  const all = PENDING.get(id);
+  if (all[kind]) clearTimeout(all[kind].timer);
+  delete all[kind];
+  const p = { value, label, done, at: Date.now(), failed: "" };
+  const fail = (why) => {
+    if (all[kind] !== p) return;
+    clearTimeout(p.timer);
+    p.failed = why;
+    p.timer = setTimeout(() => { if (all[kind] === p) { delete all[kind]; pendingChanged(); } }, PENDING_FAIL);
+    pendingChanged();
+  };
+  if (!done(hass.states)) {
+    all[kind] = p;
+    p.timer = setTimeout(() => fail("slow"), PENDING_WAIT);
+  }
+  Promise.resolve().then(call).catch(() => fail("error"));
+  pendingChanged();
+};
+
 class FeatureBase extends HTMLElement {
+  connectedCallback() { PENDING_VIEWS.add(this); this._render(); }
+  disconnectedCallback() { PENDING_VIEWS.delete(this); }
+  get _waiting() { const e = this._entity; return e ? pendingFor(e.entity_id, this._hass) : {}; }
   setConfig(config) {
     if (!config) throw new Error("Invalid configuration");
     this._config = { ...this.constructor.defaults, ...config };
@@ -214,6 +255,13 @@ class Slider extends FeatureBase {
         .cdot { position: absolute; top: 2px; left: -5px; width: 0; height: 0;
           border-left: 4px solid transparent; border-right: 4px solid transparent;
           border-top: 6px solid var(--secondary-text-color); }
+        /* Sent, but not confirmed by the unit yet. */
+        .wait .target { opacity: 0.55 !important; }
+        .anim.wait .target, .anim.wait .tv, .anim.wait .tgt .big { animation: breathe 1.1s ease-in-out infinite; }
+        .anim.wait .bar::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+          background: linear-gradient(90deg, transparent 30%, rgba(var(--rgb-primary-text-color, 255,255,255), 0.14) 50%, transparent 70%) no-repeat;
+          background-size: 60% 100%; animation: sweep 1.3s linear infinite; }
+        .fail .bar { box-shadow: 0 0 0 2px var(--error-color, #db4437) inset; }
         .edge { position: absolute; top: 0; bottom: 0; width: 18px; display: flex; align-items: center;
           justify-content: center; pointer-events: none; }
         .edge.hi { right: 0; background: linear-gradient(to left, rgba(255,106,31,0.45), transparent); }
@@ -295,14 +343,19 @@ class Slider extends FeatureBase {
   _target() {
     if (this._drag !== undefined) return this._drag;
     if (this._pending !== undefined) return this._pending;
+    const sent = this._waiting.temp;
+    if (sent && !sent.failed) return sent.value;
     return this._config.hide_no_target === false ? num(this._entity?.attributes.temperature) : targetOf(this._entity);
   }
   _send(v) {
     const id = this._entity?.entity_id;
     if (!id || !this._hass) return;
-    this._hass
-      .callService("climate", "set_temperature", { entity_id: id, temperature: v })
-      .finally(() => setTimeout(() => { this._pending = undefined; this._render(); }, 4000));
+    clearTimeout(this._kbTimer);
+    this._pending = undefined;
+    const near = this._step() / 2;
+    press(this._hass, id, "temp", { value: v, label: `${Number.isInteger(v) ? v : v.toFixed(1)}°`,
+      done: (states) => Math.abs(num(states[id]?.attributes.temperature) - v) < near,
+      call: () => this._hass.callService("climate", "set_temperature", { entity_id: id, temperature: v }) });
   }
   _pct(v) {
     const { min, max } = this._config;
@@ -409,6 +462,9 @@ class Slider extends FeatureBase {
     const color = MODE_COLOR[s.state] || "var(--primary-color)";
     const target = this._target();
     const hasTarget = Number.isFinite(target);
+    const sent = this._waiting.temp;
+    wrap.classList.toggle("wait", this._drag === undefined && (this._pending !== undefined || !!(sent && !sent.failed)));
+    wrap.classList.toggle("fail", !!sent?.failed);
     const tp = hasTarget ? this._pct(target) : 0;
     const fill = $(".fill");
     fill.style.width = off || !hasTarget ? "0" : `${tp}%`;
@@ -524,6 +580,21 @@ const ROW_CSS = `${BASE_CSS}
   .stack button span { font-size: var(--stack, 12px); line-height: 1.2; }
   button.on { color: #fff; }
   .anim button.on { animation: pop 0.3s ease; }
+  /* Pressed, but not confirmed by the unit yet: outlined with a light passing over, while the
+     setting it replaces fades back. It fills in once the unit reports the change. */
+  button.wait { color: var(--primary-text-color); outline: 2px dashed var(--wait); outline-offset: -2px;
+    box-shadow: none !important;
+    background: color-mix(in srgb, var(--wait) 18%, transparent) !important; }
+  button.wait ha-icon { color: var(--wait); }
+  .anim button.wait { outline-style: solid; animation: none; }
+  .anim button.wait::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(90deg, transparent 20%, color-mix(in srgb, var(--wait) 45%, transparent) 50%, transparent 80%) no-repeat;
+    background-size: 60% 100%; animation: sweep 1.3s linear infinite; }
+  button.leaving { opacity: 0.45; }
+  button.fail { outline: 2px solid var(--error-color, #db4437); outline-offset: -2px; }
+  .anim button.fail { animation: shake 0.35s ease; }
+  @keyframes shake { 25% { transform: translateX(-4px); } 50% { transform: translateX(4px); } 75% { transform: translateX(-2px); } }
+  select.wait { opacity: 0.6; }
   button.on.off { color: var(--primary-text-color); background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.22); }
   .anim button.on ha-icon.spin { animation: spin var(--spin, 1.5s) linear infinite; }
   .anim button.on ha-icon.flicker { animation: flicker 1.4s ease-in-out infinite; transform-origin: 50% 90%; }
@@ -553,7 +624,9 @@ class ButtonRowFeature extends FeatureBase {
     this.style.setProperty("--stack", `${z.stack}px`);
     const options = this._options(s);
     const current = this._current(s);
-    const key = JSON.stringify([options, current, s.state, s.attributes.hvac_action, this._config]);
+    const sent = this._waiting[this._kind];
+    const wanted = sent && !sent.failed ? sent.value : undefined;
+    const key = JSON.stringify([options, current, s.state, s.attributes.hvac_action, this._config, sent?.value, sent?.failed]);
     if (key === this._key) return;
     const changedOnly = this._key && this._lastOptions === JSON.stringify(options) && this._lastCfg === JSON.stringify(this._config);
     this._key = key;
@@ -567,9 +640,10 @@ class ButtonRowFeature extends FeatureBase {
         const opt = document.createElement("option");
         opt.value = o;
         opt.textContent = this._text(o);
-        opt.selected = o === current;
+        opt.selected = o === (wanted ?? current);
         sel.appendChild(opt);
       }
+      sel.classList.toggle("wait", wanted !== undefined);
       sel.addEventListener("change", () => this._set(sel.value));
       return;
     }
@@ -604,8 +678,15 @@ class ButtonRowFeature extends FeatureBase {
     for (const b of row.querySelectorAll("button")) {
       const o = b.dataset.value;
       const on = this._isOn ? this._isOn(o, current) : o === current;
+      const isSent = !!sent && (this._isOn ? this._isOn(o, sent.value) : o === sent.value);
+      const wait = isSent && !sent.failed;
       const badge = b.querySelector(".pa");
-      if (badge) badge.hidden = !(this._badge && this._badge(o, current));
+      if (badge) badge.hidden = !(this._badge && this._badge(o, wait ? sent.value : current));
+      b.classList.toggle("wait", wait);
+      b.classList.toggle("fail", isSent && !!sent.failed);
+      b.classList.toggle("leaving", on && wanted !== undefined && !wait);
+      b.setAttribute("aria-busy", wait);
+      b.style.setProperty("--wait", (o !== "off" && this._color(o, s)) || "var(--secondary-text-color)");
       const wasOn = b.classList.contains("on");
       b.classList.toggle("on", on);
       b.classList.toggle("off", o === "off");
@@ -637,6 +718,7 @@ class Modes extends ButtonRowFeature {
     ];
   }
   get _label() { return "Mode"; }
+  get _kind() { return "mode"; }
   _options(s) {
     const all = s.attributes.hvac_modes || [];
     const pick = this._config.hvac_modes;
@@ -651,7 +733,9 @@ class Modes extends ButtonRowFeature {
     return running ? motion[m] || "" : "";
   }
   _set(m) {
-    this._hass.callService("climate", "set_hvac_mode", { entity_id: this._entity.entity_id, hvac_mode: m });
+    const id = this._entity.entity_id;
+    press(this._hass, id, "mode", { value: m, label: this._text(m), done: (states) => states[id]?.state === m,
+      call: () => this._hass.callService("climate", "set_hvac_mode", { entity_id: id, hvac_mode: m }) });
   }
 }
 
@@ -676,6 +760,7 @@ class FanSpeeds extends ButtonRowFeature {
     ];
   }
   get _label() { return "Fan speed"; }
+  get _kind() { return "fan"; }
   // Units with "Low/Auto"-style modes (Daikin ducted) get speed buttons plus an Auto switch.
   // Units with a plain Auto only (most splits) keep one button per mode.
   _pairs(s) {
@@ -729,8 +814,11 @@ class FanSpeeds extends ButtonRowFeature {
   }
   _set(o) { this._send(this._variant(o, false)); }
   _send(m) {
-    if (!m || m === this._entity.attributes.fan_mode) return;
-    this._hass.callService("climate", "set_fan_mode", { entity_id: this._entity.entity_id, fan_mode: m });
+    // Already there, unless a different speed is still on its way.
+    if (!m || (m === this._entity.attributes.fan_mode && !this._waiting.fan)) return;
+    const id = this._entity.entity_id;
+    press(this._hass, id, "fan", { value: m, label: this._text(m), done: (states) => states[id]?.attributes.fan_mode === m,
+      call: () => this._hass.callService("climate", "set_fan_mode", { entity_id: id, fan_mode: m }) });
   }
 }
 
@@ -764,7 +852,8 @@ class Zones extends FeatureBase {
     this.style.setProperty("--icon", `${z.icon}px`);
     this.style.setProperty("--label", `${z.label}px`);
     const ids = (this._config.zones || []).filter((id) => h.states[id]);
-    const key = JSON.stringify([ids.map((id) => h.states[id].state), s.state, this._config]);
+    const waiting = this._waiting;
+    const key = JSON.stringify([ids.map((id) => [h.states[id].state, !!waiting[`zone:${id}`], waiting[`zone:${id}`]?.failed]), s.state, this._config]);
     if (key === this._key) return;
     this._key = key;
     const color = s.state === "off" ? "var(--secondary-text-color)" : MODE_COLOR[s.state] || "var(--primary-color)";
@@ -781,14 +870,24 @@ class Zones extends FeatureBase {
       const st = h.states[id], on = st.state === "on" || st.state === "open";
       const name = (this._config.labels || {})[id] || st.attributes.friendly_name || id;
       const icon = (this._config.icons || {})[id] || st.attributes.icon || (on ? "mdi:home" : "mdi:home-outline");
-      return `<button data-id="${id}" class="${on ? "on" : ""}${allOff ? " warn" : ""}" aria-pressed="${on}" title="${allOff ? `${name}: all zones are off` : name}"
-        style="${look(on)}">
+      const sent = waiting[`zone:${id}`];
+      return `<button data-id="${id}" class="${on ? "on" : ""}${allOff ? " warn" : ""}${sent ? (sent.failed ? " fail" : " wait") : ""}" aria-pressed="${on}" aria-busy="${!!sent && !sent.failed}" title="${allOff ? `${name}: all zones are off` : name}"
+        style="--wait:${color};${look(on)}">
         <ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${name}</span>` : ""}</button>`;
     }).join("")}</div>`;
     this.shadowRoot.innerHTML = `<style>${ROW_CSS}
       .anim button.warn { animation: breathe 1.8s ease-in-out infinite; }</style>${ids.length ? row : ""}`;
     for (const b of this.shadowRoot.querySelectorAll("button"))
-      b.addEventListener("click", () => h.callService("homeassistant", "toggle", { entity_id: b.dataset.id }));
+      b.addEventListener("click", () => this._toggle(b.dataset.id));
+  }
+  _toggle(id) {
+    const kind = `zone:${id}`, was = this._hass.states[id]?.state, now = this._waiting[kind];
+    // A second tap while waiting would toggle it straight back, or twice.
+    if (now && !now.failed) return;
+    const name = (this._config.labels || {})[id] || this._hass.states[id]?.attributes.friendly_name || id;
+    press(this._hass, this._entity.entity_id, kind, { value: id, label: `${name} ${["on", "open"].includes(was) ? "off" : "on"}`,
+      done: (states) => ![was, "unavailable", "unknown"].includes(states[id]?.state),
+      call: () => this._hass.callService("homeassistant", "toggle", { entity_id: id }) });
   }
 }
 
@@ -925,6 +1024,7 @@ class Status extends FeatureBase {
         :host { display: block; }
         .line { display: flex; align-items: center; gap: 6px; padding: 0 4px; font-size: var(--sub); font-weight: 500;
           color: var(--secondary-text-color); white-space: nowrap; overflow: hidden; transition: color 0.3s; }
+        .line.fail { color: var(--error-color, #db4437) !important; }
         .line span { overflow: hidden; text-overflow: ellipsis; }
         .line ha-icon { --mdc-icon-size: calc(var(--sub) + 4px); display: flex; flex: none; }
       </style><div class="line"><ha-icon></ha-icon><span></span></div>`;
@@ -934,7 +1034,10 @@ class Status extends FeatureBase {
     const off = s.state === "off" || s.state === "unavailable";
     const action = s.attributes.hvac_action;
     const running = !off && action && !["idle", "off"].includes(action);
-    const show = c.show_when === "always" || (c.show_when === "on" ? !off : running);
+    // The newest press still waiting (or just failed). It only brings a hidden line up when the unit is being
+    // switched to a mode, as the line is about to appear anyway.
+    const [kind, sent] = Object.entries(this._waiting).sort((a, b) => b[1].at - a[1].at)[0] || [];
+    const show = c.show_when === "always" || (c.show_when === "on" ? !off : running) || (kind === "mode" && sent.value !== "off");
     this.style.display = show ? "" : "none";
     if (!show) return;
     const [actText, actMode] = ACTION[action] || [off ? "Off" : (MODE_META[s.state] || [0, s.state])[1], null];
@@ -945,10 +1048,17 @@ class Status extends FeatureBase {
     if (head) parts.push(head);
     const fan = s.attributes.fan_mode;
     if (c.show_fan !== false && !off && fan) parts.push(`${(FAN_META[String(fan).toLowerCase()] || [0, fan])[1]} fan`);
+    if (sent) {
+      const what = kind === "fan" ? `${sent.label} fan` : sent.label;
+      parts.length = 0;
+      parts.push(sent.failed === "error" ? `Couldn't set ${what}` : sent.failed ? `No response yet to ${what}`
+        : kind !== "mode" ? `Setting ${what}…` : sent.value === "off" ? "Turning off…" : `Switching to ${what}…`);
+    }
     const line = this.shadowRoot.querySelector(".line");
+    line.classList.toggle("fail", !!sent?.failed);
     line.style.justifyContent = { center: "center", right: "flex-end" }[c.align] || "flex-start";
     line.querySelector("span").textContent = parts.join(" · ");
-    const mode = actMode || (running ? s.state : null);
+    const mode = kind === "mode" && !sent.failed ? sent.value : actMode || (running ? s.state : null);
     line.style.color = c.colour !== false && mode && MODE_COLOR[mode] ? MODE_COLOR[mode] : "";
     const icon = line.querySelector("ha-icon");
     const ic = (MODE_META[mode] || [])[0];
@@ -1037,6 +1147,9 @@ class ThermostripCard extends HTMLElement {
     this._render();
   }
   set hass(h) { this._hass = h; this._render(); }
+  // A press can show or hide the status line, so the card redraws too.
+  connectedCallback() { PENDING_VIEWS.add(this); this._render(); }
+  disconnectedCallback() { PENDING_VIEWS.delete(this); }
   getCardSize() { return 4; }
   getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6 }; }
   _part(name) { return { ...CARD_PARTS[name], ...(this._config[name] || {}) }; }
