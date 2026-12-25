@@ -5,9 +5,11 @@
 //   custom:thermostrip-status  "Cooling to 24° · Med fan"
 //   custom:thermostrip-modes   colour-coded mode buttons
 //   custom:thermostrip-fan     fan speed buttons with speed bars, or a dropdown
+//   custom:thermostrip-preset  presets such as Eco and Boost
+//   custom:thermostrip-swing   swing (vane) positions
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.12.0";
+const VERSION = "1.13.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -64,6 +66,33 @@ const BASE_CSS = `
   @media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
 `;
 
+const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+// One decimal at most, and none when it would be .0.
+const deg = (v, unit = "°") => `${Number(v.toFixed(1))}${unit}`;
+// Home Assistant hands over a new hass for every change in the house. True when nothing these ids show has changed.
+const sameFor = (a, b, ids) => !!a && ids.every((id) => a.states[id] === b.states[id])
+  && ["themes", "entities", "devices", "areas"].every((k) => a[k] === b[k]);
+// Editor output without blanks and settings still at their default, so the YAML stays short.
+const tidy = (cfg, defaults) => {
+  const blank = (v) => v === undefined || v === null || String(v).trim() === "";
+  const out = {};
+  for (let [k, v] of Object.entries(cfg)) {
+    if (["labels", "icons"].includes(k) && v) {
+      v = Object.fromEntries(Object.entries(v).filter(([, x]) => !blank(x)));
+      if (!Object.keys(v).length) continue;
+    }
+    if (!Array.isArray(v) && blank(v)) continue;
+    if (JSON.stringify(v) !== JSON.stringify(defaults[k])) out[k] = v;
+  }
+  return out;
+};
+// Fills an ha-form only when something changed, so typing and open menus are left alone.
+const fillForm = (f, hass, schema, data) => {
+  f.hass = hass;
+  const sk = JSON.stringify(schema), dk = JSON.stringify(data);
+  if (f._schemaKey !== sk) { f._schemaKey = sk; f.schema = schema; }
+  if (f._dataKey !== dk) { f._dataKey = dk; f.data = data; }
+};
 const rgbCss = (v, fallback) => Array.isArray(v) ? `rgb(${v.join(",")})` : (v || fallback);
 const SIZE_FIELD = { name: "size", selector: { select: { mode: "dropdown", options: [
   { value: "small", label: "Small" }, { value: "medium", label: "Medium" }, { value: "large", label: "Large" }] } } };
@@ -117,7 +146,11 @@ class FeatureBase extends HTMLElement {
   }
   set context(ctx) { this._ctx = ctx; this._render(); }
   set stateObj(s) { this._stateObj = s; this._render(); }
-  set hass(hass) { this._hass = hass; this._render(); }
+  set hass(hass) {
+    const old = this._hass;
+    this._hass = hass;
+    if (!sameFor(old, hass, [this._ctx?.entity_id, ...(this._config?.zones || [])])) this._render();
+  }
   get _entity() {
     const id = this._ctx?.entity_id;
     return (id && this._hass?.states[id]) || this._stateObj;
@@ -217,7 +250,7 @@ class Slider extends FeatureBase {
         .nudge:active { transform: scale(0.9); }
         .nudge ha-icon { --mdc-icon-size: 20px; display: flex; }
         .bar { position: relative; flex: 1; border-radius: var(--feature-border-radius, 12px);
-          overflow: hidden; touch-action: none; cursor: pointer; outline: none;
+          overflow: hidden; touch-action: pan-y; cursor: pointer; outline: none;
           background: rgba(var(--rgb-primary-text-color, 255,255,255), 0.06); }
         .bar:focus-visible { box-shadow: 0 0 0 2px var(--primary-color) inset; }
         .fill { position: absolute; top: 0; bottom: 0; left: 0; opacity: var(--fill-op, 0.4);
@@ -291,6 +324,7 @@ class Slider extends FeatureBase {
       </div>`;
     const bar = this.shadowRoot.querySelector(".bar");
     bar.addEventListener("pointerdown", (e) => {
+      if (e.button) return;
       bar.setPointerCapture(e.pointerId);
       bar.classList.add("dragging");
       this._drag = this._valueAt(e.clientX);
@@ -301,11 +335,13 @@ class Slider extends FeatureBase {
       this._drag = this._valueAt(e.clientX);
       this._render();
     });
-    const end = () => {
+    const end = (e) => {
       if (this._drag === undefined) return;
       bar.classList.remove("dragging");
       const v = this._drag;
       this._drag = undefined;
+      // The page scrolled instead (a swipe over the bar on a phone): leave the target alone.
+      if (e.type === "pointercancel") { this._render(); return; }
       this._pending = v;
       this._send(v);
     };
@@ -316,6 +352,8 @@ class Slider extends FeatureBase {
       // No target yet: start from the middle of the scale.
       const v = this._clamp(Number.isFinite(from) ? from + dir * this._step()
         : Math.round((this._config.min + this._config.max) / 2));
+      // At the end of the scale, or past it: + must never lower the target, nor − raise it.
+      if (Number.isFinite(from) && (v - from) * dir <= 0) return;
       this._pending = v;
       this._render();
       clearTimeout(this._kbTimer);
@@ -332,13 +370,18 @@ class Slider extends FeatureBase {
   }
 
   _step() { return Number(this._entity?.attributes.target_temp_step) || 0.5; }
-  _clamp(v) { const { min, max } = this._config; return Math.min(max, Math.max(min, v)); }
+  // Within the scale, and within what the unit accepts.
+  _clamp(v) {
+    const { min, max } = this._config, a = this._entity?.attributes || {};
+    const lo = Math.max(min, num(a.min_temp) || min), hi = Math.min(max, num(a.max_temp) || max);
+    return lo > hi ? v : Math.min(hi, Math.max(lo, v));
+  }
   _valueAt(x) {
     const r = this.shadowRoot.querySelector(".bar").getBoundingClientRect();
     const { min, max } = this._config;
     const raw = min + ((x - r.left) / r.width) * (max - min);
     const step = this._step();
-    return this._clamp(Math.round(raw / step) * step);
+    return this._clamp(Number((Math.round(raw / step) * step).toFixed(2)));
   }
   _target() {
     if (this._drag !== undefined) return this._drag;
@@ -353,7 +396,7 @@ class Slider extends FeatureBase {
     clearTimeout(this._kbTimer);
     this._pending = undefined;
     const near = this._step() / 2;
-    press(this._hass, id, "temp", { value: v, label: `${Number.isInteger(v) ? v : v.toFixed(1)}°`,
+    press(this._hass, id, "temp", { value: v, label: deg(v),
       done: (states) => Math.abs(num(states[id]?.attributes.temperature) - v) < near,
       call: () => this._hass.callService("climate", "set_temperature", { entity_id: id, temperature: v }) });
   }
@@ -381,6 +424,8 @@ class Slider extends FeatureBase {
       root.appendChild(st);
     } else if (!hide && st) st.remove();
     const inner = root.querySelector("ha-tile-container")?.shadowRoot;
+    // The tile may not have drawn its inside yet.
+    if (hide && !inner && (this._tries = (this._tries || 0) + 1) < 20) setTimeout(() => this._tileHeader(!!this._config?.hide_header), 300);
     if (inner) {
       let st2 = inner.getElementById("thermostrip-hide-header");
       if (hide && !st2) {
@@ -419,14 +464,13 @@ class Slider extends FeatureBase {
     const z = sizeOf(c);
     this._tileHeader(!!c.hide_header);
     const $ = (q) => this.shadowRoot.querySelector(q);
-    const fmt = (v) => `${Number.isInteger(v) ? v : v.toFixed(1)}°`;
+    const fmt = (v) => deg(v);
     this.style.setProperty("--bar", `${z.bar}px`);
     this.style.setProperty("--big", `${z.big}px`);
     this.style.setProperty("--sub", `${z.sub}px`);
     const wrap = $(".wrap");
     wrap.classList.toggle("anim", this._animate);
-    // readout: both | room | off. The older show_readout switch still works.
-    const readout = c.readout || (c.show_readout === false ? "off" : "both");
+    const readout = c.readout || "both"; // both | room | off
     const roomOnly = readout === "room";
     $(".head").style.display = readout === "off" ? "none" : "";
     // Fan and dry modes have no target, so the bar and the big target go; the room temperature readout stays.
@@ -502,7 +546,7 @@ class Slider extends FeatureBase {
     const cur = num(s.attributes.current_temperature);
     const hasCur = Number.isFinite(cur);
     $(".mid").textContent = hasCur ? fmt(cur) : "";
-    const [actText, actMode] = ACTION[action] || [off ? "Off" : "", null];
+    const [actText, actMode] = s.state === "unavailable" ? ["Unavailable", null] : ACTION[action] || [off ? "Off" : "", null];
     const act = $(".act");
     const place = roomOnly && !c.title ? "Current temperature" : "Inside";
     const showAct = c.show_action !== false && actText;
@@ -607,6 +651,10 @@ const ROW_CSS = `${BASE_CSS}
 `;
 
 class ButtonRowFeature extends FeatureBase {
+  // Settings that mean "nothing on" stay grey when chosen.
+  _neutral(o) { return o === "off"; }
+  // More buttons than this and the labels go under the icons.
+  get _stackAfter() { return 5; }
   // A name from the editor's "Rename labels" wins over the built-in one.
   _text(o) { return (this._config.labels || {})[o] || this._meta(o)[1]; }
   static renameField(modes, meta) {
@@ -623,6 +671,8 @@ class ButtonRowFeature extends FeatureBase {
     this.style.setProperty("--label", `${z.label}px`);
     this.style.setProperty("--stack", `${z.stack}px`);
     const options = this._options(s);
+    // Nothing to choose from, such as a heater without fan speeds: no empty row.
+    this.style.display = options.length ? "" : "none";
     const current = this._current(s);
     const sent = this._waiting[this._kind];
     const wanted = sent && !sent.failed ? sent.value : undefined;
@@ -650,7 +700,7 @@ class ButtonRowFeature extends FeatureBase {
 
     // Labels sit beside the icon when there is room, under it when the row is busy.
     const labels = this._config.show_labels !== false;
-    const stack = labels && options.length > 5;
+    const stack = labels && options.length > this._stackAfter;
     if (!changedOnly) {
       this.shadowRoot.innerHTML = `<style>${ROW_CSS}</style><div class="row" role="group" aria-label="${this._label}"></div>`;
       const row = this.shadowRoot.querySelector(".row");
@@ -660,7 +710,7 @@ class ButtonRowFeature extends FeatureBase {
         b.dataset.value = o;
         if (this._meta(o)[3] !== undefined) b.classList.add("lv");
         b.title = label;
-        b.innerHTML = `<ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${label}</span>` : ""}${levelHtml(this._meta(o)[3], this._meta(o)[4])}<sup class="pa" hidden style="font-size:0.7em;font-weight:700;margin-left:1px;align-self:flex-start">A</sup>`;
+        b.innerHTML = `<ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${esc(label)}</span>` : ""}${levelHtml(this._meta(o)[3], this._meta(o)[4])}<sup class="pa" hidden style="font-size:0.7em;font-weight:700;margin-left:1px;align-self:flex-start">A</sup>`;
         // A button can also have a hold action (fan Auto: hold for full Auto).
         let timer, held = false;
         if (this._hold) {
@@ -686,13 +736,13 @@ class ButtonRowFeature extends FeatureBase {
       b.classList.toggle("fail", isSent && !!sent.failed);
       b.classList.toggle("leaving", on && wanted !== undefined && !wait);
       b.setAttribute("aria-busy", wait);
-      b.style.setProperty("--wait", (o !== "off" && this._color(o, s)) || "var(--secondary-text-color)");
+      b.style.setProperty("--wait", (!this._neutral(o) && this._color(o, s)) || "var(--secondary-text-color)");
       const wasOn = b.classList.contains("on");
       b.classList.toggle("on", on);
-      b.classList.toggle("off", o === "off");
+      b.classList.toggle("off", this._neutral(o));
       b.classList.toggle("rest", on && this._label === "Mode" && o === s.state && isResting(s));
       b.setAttribute("aria-pressed", on);
-      b.style.background = on && o !== "off" ? this._color(o, s) : "";
+      b.style.background = on && !this._neutral(o) ? this._color(o, s) : "";
       const icon = b.querySelector("ha-icon");
       icon.className = on ? this._motion(o, s) : "";
       icon.style.setProperty("--spin", `${this._meta(o)[2] || 1.5}s`);
@@ -719,6 +769,11 @@ class Modes extends ButtonRowFeature {
   }
   get _label() { return "Mode"; }
   get _kind() { return "mode"; }
+  // Some units have both heat_cool and auto; two buttons called Auto can't be told apart.
+  _text(m) {
+    const both = m === "heat_cool" && !(this._config.labels || {})[m] && (this._entity?.attributes.hvac_modes || []).includes("auto");
+    return both ? "Heat/Cool" : super._text(m);
+  }
   _options(s) {
     const all = s.attributes.hvac_modes || [];
     const pick = this._config.hvac_modes;
@@ -822,9 +877,60 @@ class FanSpeeds extends ButtonRowFeature {
   }
 }
 
+// ---------------------------------------------------------------- presets and swing
+const PRESET_META = {
+  none: ["mdi:circle-off-outline", "None"], away: ["mdi:home-export-outline", "Away"], eco: ["mdi:leaf", "Eco"],
+  boost: ["mdi:rocket-launch", "Boost"], comfort: ["mdi:sofa", "Comfort"], home: ["mdi:home", "Home"],
+  sleep: ["mdi:bed", "Sleep"], activity: ["mdi:motion-sensor", "Activity"],
+};
+const SWING_META = {
+  off: ["mdi:arrow-oscillating-off", "Off"], on: ["mdi:arrow-oscillating", "On"],
+  vertical: ["mdi:arrow-up-down", "Vertical"], horizontal: ["mdi:arrow-left-right", "Horizontal"],
+  both: ["mdi:arrow-all", "Both"], "3d": ["mdi:arrow-all", "3D"],
+};
+// A row for a setting that is a plain list on the climate entity: `${what}_modes`, `${what}_mode` and set_${what}_mode.
+const listRow = (what, label, meta, icon) => class extends ButtonRowFeature {
+  static defaults = { show_labels: true, style: "icons", size: "medium", animate: true };
+  static getStubConfig() { return { type: `custom:thermostrip-${what}` }; }
+  static schema(entity) {
+    const modes = entity?.attributes[`${what}_modes`] || [];
+    const name = (m) => (meta[String(m).toLowerCase()] || [0, m])[1];
+    return [
+      ...(modes.length ? [{ name: `${what}_modes`, selector: { select: { multiple: true, reorder: true, mode: "list",
+        options: modes.map((m) => ({ value: m, label: name(m) })) } } }] : []),
+      { name: "style", selector: { select: { mode: "dropdown", options: [
+        { value: "icons", label: "Buttons" }, { value: "dropdown", label: "Dropdown" }] } } },
+      SIZE_FIELD,
+      { name: "show_labels", selector: { boolean: {} } },
+      { name: "animate", selector: { boolean: {} } },
+      ButtonRowFeature.renameField(modes, name),
+    ];
+  }
+  get _label() { return label; }
+  get _kind() { return what; }
+  get _stackAfter() { return 3; }
+  _neutral(o) { return ["off", "none"].includes(String(o).toLowerCase()); }
+  _options(s) {
+    const all = s.attributes[`${what}_modes`] || [], pick = this._config[`${what}_modes`];
+    return pick && pick.length ? pick.filter((m) => all.includes(m)) : all;
+  }
+  _current(s) { return s.attributes[`${what}_mode`]; }
+  _meta(m) { return meta[String(m).toLowerCase()] || [icon, m]; }
+  _color(_m, s) { return MODE_COLOR[s.state] || "var(--primary-color)"; }
+  _motion() { return ""; }
+  _set(m) {
+    const id = this._entity.entity_id, key = `${what}_mode`;
+    press(this._hass, id, what, { value: m, label: this._text(m), done: (states) => states[id]?.attributes[key] === m,
+      call: () => this._hass.callService("climate", `set_${key}`, { entity_id: id, [key]: m }) });
+  }
+};
+class Presets extends listRow("preset", "Preset", PRESET_META, "mdi:tune-variant") {}
+class Swing extends listRow("swing", "Swing", SWING_META, "mdi:arrow-oscillating") {}
+
 // ---------------------------------------------------------------- zones
 // Zone switches (or any on/off entity) as buttons inside the climate tile.
 // A zone that is on takes the running mode's colour.
+const zoneOn = (st) => !!st && !["off", "closed", "unavailable", "unknown"].includes(st.state);
 class Zones extends FeatureBase {
   static defaults = { size: "medium", show_labels: true, animate: true, style: "outline" };
   static getStubConfig() { return { type: "custom:thermostrip-zones", zones: [] }; }
@@ -861,15 +967,15 @@ class Zones extends FeatureBase {
     // Outline: a zone that is on gets a coloured border, tint and icon, so it reads apart from the mode buttons.
     // The unit is running but every zone is shut: nothing is being conditioned, so the row pulses amber.
     const allOff = s.state !== "off" && s.state !== "unavailable" && ids.length > 0 &&
-      ids.every((id) => !["on", "open"].includes(h.states[id].state));
+      ids.every((id) => !zoneOn(h.states[id]));
     const look = (on) => allOff ? "color:#e8b10c;box-shadow:inset 0 0 0 2px #e8b10c;background:color-mix(in srgb, #e8b10c 12%, transparent)"
       : !on ? "" : this._config.style === "filled"
       ? (s.state !== "off" ? `background:${color}` : "background:rgba(var(--rgb-primary-text-color,255,255,255),0.22)")
       : `color:${color};box-shadow:inset 0 0 0 2px ${color};background:color-mix(in srgb, ${color} 14%, transparent)`;
     const row = `<div class="row ${this._animate ? "anim" : ""}" role="group" aria-label="Zones">${ids.map((id) => {
-      const st = h.states[id], on = st.state === "on" || st.state === "open";
-      const name = (this._config.labels || {})[id] || st.attributes.friendly_name || id;
-      const icon = (this._config.icons || {})[id] || st.attributes.icon || (on ? "mdi:home" : "mdi:home-outline");
+      const st = h.states[id], on = zoneOn(st);
+      const name = esc((this._config.labels || {})[id] || st.attributes.friendly_name || id);
+      const icon = esc((this._config.icons || {})[id] || st.attributes.icon || (on ? "mdi:home" : "mdi:home-outline"));
       const sent = waiting[`zone:${id}`];
       return `<button data-id="${id}" class="${on ? "on" : ""}${allOff ? " warn" : ""}${sent ? (sent.failed ? " fail" : " wait") : ""}" aria-pressed="${on}" aria-busy="${!!sent && !sent.failed}" title="${allOff ? `${name}: all zones are off` : name}"
         style="--wait:${color};${look(on)}">
@@ -885,7 +991,7 @@ class Zones extends FeatureBase {
     // A second tap while waiting would toggle it straight back, or twice.
     if (now && !now.failed) return;
     const name = (this._config.labels || {})[id] || this._hass.states[id]?.attributes.friendly_name || id;
-    press(this._hass, this._entity.entity_id, kind, { value: id, label: `${name} ${["on", "open"].includes(was) ? "off" : "on"}`,
+    press(this._hass, this._entity.entity_id, kind, { value: id, label: `${name} ${zoneOn(this._hass.states[id]) ? "off" : "on"}`,
       done: (states) => ![was, "unavailable", "unknown"].includes(states[id]?.state),
       call: () => this._hass.callService("homeassistant", "toggle", { entity_id: id }) });
   }
@@ -972,7 +1078,7 @@ class Header extends FeatureBase {
     this.shadowRoot.querySelector(".name").textContent = (c.title || "").trim() || s.attributes.friendly_name || "";
     const cur = num(s.attributes.current_temperature);
     const t = this.shadowRoot.querySelector(".temp");
-    t.textContent = c.show_temp !== false && Number.isFinite(cur) ? `${Number.isInteger(cur) ? cur : cur.toFixed(1)}°` : "";
+    t.textContent = c.show_temp !== false && Number.isFinite(cur) ? deg(cur) : "";
     // Temperature alert: the room temperature takes a colour once it is this far from the target.
     const target = targetOf(s);
     const off = s.state === "off" || s.state === "unavailable";
@@ -1040,16 +1146,20 @@ class Status extends FeatureBase {
     const show = c.show_when === "always" || (c.show_when === "on" ? !off : running) || (kind === "mode" && sent.value !== "off");
     this.style.display = show ? "" : "none";
     if (!show) return;
-    const [actText, actMode] = ACTION[action] || [off ? "Off" : (MODE_META[s.state] || [0, s.state])[1], null];
+    const [actText, actMode] = s.state === "unavailable" ? ["Unavailable", null] : ACTION[action] || [off ? "Off" : (MODE_META[s.state] || [0, s.state])[1], null];
     const t = targetOf(s);
     const parts = [];
     let head = actText || "";
-    if (c.show_target !== false && !off && Number.isFinite(t)) head += `${head ? " to " : ""}${Number.isInteger(t) ? t : t.toFixed(1)}°`;
+    if (c.show_target !== false && !off && Number.isFinite(t)) {
+      // "Cooling to 23°", but "Idle · set to 23°" while it isn't heading there.
+      if (["idle", "fan"].includes(action)) { parts.push(head); head = `set to ${deg(t)}`; }
+      else head += `${head ? " to " : ""}${deg(t)}`;
+    }
     if (head) parts.push(head);
     const fan = s.attributes.fan_mode;
     if (c.show_fan !== false && !off && fan) parts.push(`${(FAN_META[String(fan).toLowerCase()] || [0, fan])[1]} fan`);
     if (sent) {
-      const what = kind === "fan" ? `${sent.label} fan` : sent.label;
+      const what = kind === "fan" || kind === "swing" ? `${sent.label} ${kind}` : sent.label;
       parts.length = 0;
       parts.push(sent.failed === "error" ? `Couldn't set ${what}` : sent.failed ? `No response yet to ${what}`
         : kind !== "mode" ? `Setting ${what}…` : sent.value === "off" ? "Turning off…" : `Switching to ${what}…`);
@@ -1072,13 +1182,15 @@ Header.prototype._tileHeader = Slider.prototype._tileHeader;
 // ---------------------------------------------------------------- visual editor
 const LABELS = {
   min: "Scale start", max: "Scale end", 
-  show_scale: "Show scale and ticks", size: "Text size", show_readout: "Show big target and room temperature", readout: "Readout above the bar", show_buttons: "Show − and + buttons", hide_header: "Hide the tile's icon and name", title: "Title beside the readout", bar_strength: "Bar colour strength", show_action: "Show what the unit is doing (Cooling, Idle…)", show_current: "Mark room temperature on the bar", show_progress: "Shade the gap between room and target", flow: "Flow towards the target while running", animate: "Animate", hvac_modes: "Modes (tick and drag to order)",
-  fan_modes: "Fan speeds (tick and drag to order)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_reached: "Show the target reached tick", hide_no_target: "Hide the slider in fan and dry modes", pair_auto: "Combine Low/Auto-style modes with their speed",  speed_default: "Tapping a speed", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Hide the slider, fan and zones while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
+  show_scale: "Show scale and ticks", size: "Text size", readout: "Readout above the bar", show_buttons: "Show − and + buttons", hide_header: "Hide the tile's icon and name", title: "Title beside the readout", bar_strength: "Bar colour strength", show_action: "Show what the unit is doing (Cooling, Idle…)", show_current: "Mark room temperature on the bar", show_progress: "Shade the gap between room and target", flow: "Flow towards the target while running", animate: "Animate", hvac_modes: "Modes (tick and drag to order; none ticked shows all)",
+  fan_modes: "Fan speeds (tick and drag to order; none ticked shows all)", preset_modes: "Presets (tick and drag to order; none ticked shows all)", swing_modes: "Swing (tick and drag to order; none ticked shows all)", style: "Style", show_labels: "Show labels", zones: "Zone switches", icons: "Icons", show_when: "Show", show_reached: "Show the target reached tick", hide_no_target: "Hide the slider in fan and dry modes", pair_auto: "Combine Low/Auto-style modes with their speed",  speed_default: "Tapping a speed", show_icon: "Show an icon", alert: "Colour the room temperature when it is far from the target", alert_threshold: "How far (degrees)", alert_above_colour: "Colour when warmer", alert_below_colour: "Colour when cooler", show: "Show this part", collapse_when_off: "Show only the title and modes while off", accent: "Mode colour on the card", entity: "Climate entity", show_temp: "Show the room temperature", status: "Status (Cooling to 24° · Med fan)", align: "Alignment", show_target: "Include the target temperature", show_fan: "Include the fan speed", colour: "Colour it by mode",
 };
 const FEATURES = {
   "custom:thermostrip-slider": Slider,
   "custom:thermostrip-modes": Modes,
   "custom:thermostrip-fan": FanSpeeds,
+  "custom:thermostrip-preset": Presets,
+  "custom:thermostrip-swing": Swing,
   "custom:thermostrip-zones": Zones,
   "custom:thermostrip-status": Status,
   "custom:thermostrip-header": Header,
@@ -1096,20 +1208,13 @@ class Editor extends HTMLElement {
       this._form = document.createElement("ha-form");
       this._form.computeLabel = (s) => s.hint || LABELS[s.name] || s.name;
       this._form.addEventListener("value-changed", (e) => {
-        const config = { ...e.detail.value, type: this._config.type };
-        // Drop cleared names so the built-in label comes back.
-        if (config.labels) {
-          const l = Object.fromEntries(Object.entries(config.labels).filter(([, v]) => v && String(v).trim()));
-          if (Object.keys(l).length) config.labels = l; else delete config.labels;
-        }
+        const config = { type: this._config.type, ...tidy({ ...e.detail.value, type: undefined }, FEATURES[this._config.type].defaults) };
         this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
       });
       this.appendChild(this._form);
     }
     const entity = this._hass.states[this._ctx?.entity_id];
-    this._form.hass = this._hass;
-    this._form.schema = cls.schema(entity, this._config);
-    this._form.data = { ...cls.defaults, ...this._config };
+    fillForm(this._form, this._hass, cls.schema(entity, this._config), { ...cls.defaults, ...this._config });
   }
 }
 
@@ -1122,6 +1227,8 @@ const PARTS = [
   ["slider", "thermostrip-slider", () => Slider, "Slider"],
   ["modes", "thermostrip-modes", () => Modes, "Modes"],
   ["fan", "thermostrip-fan", () => FanSpeeds, "Fan speeds"],
+  ["preset", "thermostrip-preset", () => Presets, "Presets"],
+  ["swing", "thermostrip-swing", () => Swing, "Swing"],
   ["zones", "thermostrip-zones", () => Zones, "Zones"],
 ];
 // What the card starts each part with, before your own settings.
@@ -1131,9 +1238,12 @@ const CARD_PARTS = {
   slider: { show: true, size: "large", readout: "off", show_scale: false, show_current: false, show_progress: false, hide_header: false },
   modes: { show: true },
   fan: { show: true },
+  preset: { show: false },
+  swing: { show: false },
   zones: { show: true },
 };
-const COLLAPSIBLE = ["status", "slider", "fan", "zones"];
+const CARD_DEFAULTS = { accent: "edge", collapse_when_off: false };
+const COLLAPSIBLE = ["status", "slider", "fan", "preset", "swing", "zones"];
 
 class ThermostripCard extends HTMLElement {
   static getConfigElement() { return document.createElement("thermostrip-card-editor"); }
@@ -1146,7 +1256,12 @@ class ThermostripCard extends HTMLElement {
     this._built = "";
     this._render();
   }
-  set hass(h) { this._hass = h; this._render(); }
+  set hass(h) {
+    const old = this._hass;
+    this._hass = h;
+    if (!sameFor(old, h, [this._config?.entity, ...(this._config?.zones?.zones || [])])) this._render();
+    else for (const el of this._els || []) el.hass = h;
+  }
   // A press can show or hide the status line, so the card redraws too.
   connectedCallback() { PENDING_VIEWS.add(this); this._render(); }
   disconnectedCallback() { PENDING_VIEWS.delete(this); }
@@ -1195,10 +1310,13 @@ class ThermostripCard extends HTMLElement {
       }
     }
     if (!s) {
-      this.shadowRoot.querySelector(".body").innerHTML = `<div class="warn">${c.entity} not found</div>`;
+      this.shadowRoot.querySelector(".body").innerHTML = `<div class="warn">${esc(c.entity)} not found</div>`;
+      // Start again when it comes back, such as after Home Assistant restarts.
+      this._built = "";
       return;
     }
-    for (const el of this._els) el.hass = h;
+    // Drawn here rather than left to their own hass check: what they show or hide decides the layout below.
+    for (const el of this._els) { el._hass = h; el._render(); }
     const off = s.state === "off" || s.state === "unavailable";
     // A part that has hidden itself (the slider in fan and dry modes) takes its row gap with it.
     for (const w of this.shadowRoot.querySelectorAll(".part"))
@@ -1230,16 +1348,13 @@ class ThermostripCardEditor extends HTMLElement {
       this._form = document.createElement("ha-form");
       this._form.computeLabel = (sch) => sch.hint || LABELS[sch.name] || sch.name;
       this._form.addEventListener("value-changed", (e) => {
-        const config = { ...e.detail.value, type: "custom:thermostrip-card" };
-        for (const [name] of PARTS) {
-          const pc = config[name];
-          if (!pc) continue;
-          for (const k of ["labels", "icons"]) {
-            if (!pc[k]) continue;
-            const l = Object.fromEntries(Object.entries(pc[k]).filter(([, v]) => v && String(v).trim()));
-            if (Object.keys(l).length) pc[k] = l; else delete pc[k];
-          }
-          delete pc.hide_header;
+        const { type, ...rest } = e.detail.value;
+        const config = { type: "custom:thermostrip-card", ...tidy(rest, CARD_DEFAULTS) };
+        for (const [name, , cls] of PARTS) {
+          if (!config[name]) continue;
+          const { hide_header, ...pc } = config[name];
+          config[name] = tidy(pc, { ...cls().defaults, ...CARD_PARTS[name] });
+          if (!Object.keys(config[name]).length) delete config[name];
         }
         this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
       });
@@ -1249,8 +1364,7 @@ class ThermostripCardEditor extends HTMLElement {
     const entity = this._hass.states[c.entity];
     // The tile-only options make no sense inside the card.
     const strip = (list) => list.filter((f) => f.name !== "hide_header");
-    this._form.hass = this._hass;
-    this._form.schema = [
+    const schema = [
       { name: "entity", selector: { entity: { domain: "climate" } } },
       { name: "collapse_when_off", selector: { boolean: {} } },
       { name: "accent", selector: { select: { mode: "dropdown", options: [
@@ -1260,9 +1374,9 @@ class ThermostripCardEditor extends HTMLElement {
         schema: [{ name: "show", selector: { boolean: {} } }, ...strip(cls().schema(entity, { ...CARD_PARTS[name], ...(c[name] || {}) }))],
       })),
     ];
-    const data = { accent: "edge", collapse_when_off: false, ...c };
+    const data = { ...CARD_DEFAULTS, ...c };
     for (const [name, , cls] of PARTS) data[name] = { ...cls().defaults, ...CARD_PARTS[name], ...(c[name] || {}) };
-    this._form.data = data;
+    fillForm(this._form, this._hass, schema, data);
   }
 }
 
@@ -1275,6 +1389,8 @@ const TYPES = [
   ["thermostrip-status", Status, "Thermostrip status line", "Cooling to 24° · Med fan"],
   ["thermostrip-modes", Modes, "Thermostrip modes", "Colour-coded mode buttons"],
   ["thermostrip-fan", FanSpeeds, "Thermostrip fan speeds", "Fan speed buttons with speed bars"],
+  ["thermostrip-preset", Presets, "Thermostrip presets", "Preset buttons such as Eco and Boost"],
+  ["thermostrip-swing", Swing, "Thermostrip swing", "Swing (vane) buttons"],
   ["thermostrip-zones", Zones, "Thermostrip zones", "Zone switches as buttons"],
 ];
 for (const [tag, cls, name, description] of TYPES) {
@@ -1282,7 +1398,8 @@ for (const [tag, cls, name, description] of TYPES) {
   if (!window.customCardFeatures.some((f) => f.type === tag)) {
     window.customCardFeatures.push({
       type: tag, name, description, configurable: true,
-      supported: (stateObj) => stateObj.entity_id.startsWith("climate."),
+      supported: (stateObj) => !!stateObj?.entity_id?.startsWith("climate."),
+      isSupported: (_hass, context) => !!context?.entity_id?.startsWith("climate."),
     });
   }
 }
@@ -1291,17 +1408,6 @@ console.info(`%c THERMOSTRIP %c ${VERSION} `, "color:#fff;background:#2b9af9;fon
 // ---------------------------------------------------------------- floor plan heat map
 // Rooms drawn as rectangles (in any units, e.g. traced off a floor plan), each tinted by its temperature.
 const HEAT_STOPS = [[0, [43, 154, 249]], [0.3, [31, 191, 166]], [0.55, [232, 177, 12]], [0.78, [255, 106, 31]], [1, [229, 57, 53]]];
-const heatColour = (t) => {
-  t = Math.max(0, Math.min(1, t));
-  for (let i = 1; i < HEAT_STOPS.length; i++) {
-    const [p1, c1] = HEAT_STOPS[i], [p0, c0] = HEAT_STOPS[i - 1];
-    if (t <= p1) {
-      const f = (t - p0) / (p1 - p0);
-      return `rgb(${c0.map((v, k) => Math.round(v + (c1[k] - v) * f)).join(",")})`;
-    }
-  }
-};
-
 const HUM_STOPS = [[0, [232, 177, 12]], [0.35, [31, 191, 166]], [0.65, [31, 191, 166]], [1, [43, 154, 249]]];
 const stopColour = (stops, t) => {
   t = Math.max(0, Math.min(1, t));
@@ -1323,7 +1429,8 @@ const ago = (ms) => {
 const PLAN_TEXT = { medium: 1, large: 1.6, extra_large: 2.2 };
 // Text sizes and positions for one room. Bigger text grows only as far as the room allows,
 // and a name with several words can take two lines when that lets it be larger.
-const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+// An open window: its frame with the sash swung out.
+const windowMark = (x, y, size) => `<g class="win" hidden transform="translate(${x} ${y}) scale(${size / 20})"><path d="M3 1h14v18H3z M3 1l9 4v18l-9-4z"/></g>`;
 const planText = (r, scale) => {
   const [x, y, w, h] = r.rect;
   const cx = x + w / 2, cy = y + h / 2, name = String(r.name || "");
@@ -1331,7 +1438,7 @@ const planText = (r, scale) => {
   const nm0 = small ? 13 : 16, tv0 = small ? 17 : 24;
   const line = (cls, at, size, text = "") => `<text class="${cls}" x="${cx}" y="${at}" style="font-size:${size}px">${esc(text)}</text>`;
   if (scale === 1)
-    return line("nm", cy - (small ? 8 : 12), nm0, name) + line("tv", cy + (small ? 12 : 18), tv0)
+    return windowMark(x + 7, y + 7, 18) + line("nm", cy - (small ? 8 : 12), nm0, name) + line("tv", cy + (small ? 12 : 18), tv0)
       + line("age", cy + (small ? 30 : 42), 12)
       + `<text class="ac" x="${x + w - 16}" y="${y + 18}" style="font-size:22px"></text>`;
   const fit = (lines) => Math.min(nm0 * scale, (w * 0.9) / (Math.max(1, ...lines.map((l) => l.length)) * 0.56));
@@ -1349,8 +1456,8 @@ const planText = (r, scale) => {
   nm *= k; tv *= k;
   const age = Math.max(12, nm * 0.7), ac = Math.min(22 * Math.min(scale, 1.3), Math.min(w, h) * 0.24);
   // Centred, but clear of the AC marker in the corner when there is one.
-  const top = Math.max(cy - (tall * k) / 2, r.climate ? Math.min(y + ac * 1.3, y + h - tall * k - 4) : y);
-  return lines.map((l, i) => line("nm", top + nm * 1.15 * (i + 0.5), nm, l)).join("")
+  const top = Math.max(cy - (tall * k) / 2, r.climate || r.windows ? Math.min(y + ac * 1.3, y + h - tall * k - 4) : y);
+  return windowMark(x + ac * 0.3, y + ac * 0.3, ac * 0.85) + lines.map((l, i) => line("nm", top + nm * 1.15 * (i + 0.5), nm, l)).join("")
     + line("tv", top + nm * 1.15 * lines.length + tv * 0.6, tv)
     + line("age", Math.min(top + tall * k + age * 0.6, y + h - age * 0.6), age)
     + `<text class="ac" x="${x + w - ac * 0.7}" y="${y + ac * 0.8}" style="font-size:${ac}px"></text>`;
@@ -1364,37 +1471,55 @@ class ThermostripFloorplan extends HTMLElement {
   }
   setConfig(config) {
     if (!Array.isArray(config?.levels)) throw new Error("Add floors under levels, each with rooms");
-    this._config = { min: 18, max: 34, scale: "fixed", scale_margin: 5, humidity_min: 20, humidity_max: 70, stale_minutes: 120, trend_minutes: 30, trend_threshold: 0.3, view: "plan", ...config };
+    this._config = { ...PLAN_DEFAULTS, ...config };
     // Rooms used only for the bars need no position.
     this._config.levels = config.levels.map((l) => ({ ...l, rooms: (l.rooms || []).map((r) => (r.rect ? r : { ...r, rect: [0, 0, 150, 150] })) }));
     this._mode = this._mode || "temp";
     this._built = false;
-    this._trend = {};
-    this._histAt = 0;
+    this._trend = this._trend || {};
+    this._ids = [this._config.outside, this._config.outside_humidity, ...this._rooms().flatMap((r) => [r.entity, r.humidity, r.windows,
+      [].concat(r.climate || []).flatMap((x) => (typeof x === "string" ? x : [x.entity, x.zone]))])].flat(2).filter(Boolean);
     this._render();
   }
-  set hass(h) { this._hass = h; this._render(); this._history(); this._dayRange(); }
+  set hass(h) {
+    const old = this._hass;
+    this._hass = h;
+    if (!sameFor(old, h, this._ids || [])) this._render();
+    this._history();
+    this._dayRange();
+  }
   connectedCallback() { this._tick = setInterval(() => this._render(), 60000); }
-  disconnectedCallback() { clearInterval(this._tick); }
+  disconnectedCallback() { clearInterval(this._tick); clearTimeout(this._back); if (this._at) this._goTo(0); }
   getCardSize() { return 6; }
   getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6 }; }
   _rooms() { return this._config.levels.flatMap((l) => l.rooms || []); }
-  _read(entity) {
+  // The first of its sensors with a reading: now, or at the time the timeline is on.
+  _read(entity, live) {
+    if (this._at && !live) {
+      for (const id of [].concat(entity || [])) {
+        const v = this._then(id);
+        if (Number.isFinite(v)) return { id, v, st: { last_updated: new Date() } };
+      }
+      return { id: [].concat(entity || [])[0], v: NaN };
+    }
     for (const id of [].concat(entity || [])) {
       const st = this._hass.states[id];
-      const v = Number(st?.state);
+      const v = num(st?.state);
       if (st && Number.isFinite(v)) return { id, v, st };
     }
     return { id: [].concat(entity || [])[0], v: NaN };
   }
-  _fmt(v, unit = "°") { return `${Number.isInteger(v) ? v : v.toFixed(1)}${unit}`; }
   // Change over the last trend_minutes, from the recorder, refreshed every 5 minutes.
   async _history() {
     const c = this._config, h = this._hass;
-    if (!c || !h?.callWS || c.show_trend === false || Date.now() - this._histAt < 300000) return;
+    if (!c || !h?.callWS || c.show_trend === false) return;
+    const ids = [...new Set([...this._rooms().flatMap((r) => [].concat(r.entity || [], r.humidity || [])),
+      ...(c.view === "plan" ? [] : [].concat(c.outside || [], c.outside_humidity || []))])];
+    // Editing sets the config on every change; only new sensors or a new period need asking again.
+    const key = `${c.trend_minutes}:${ids.join()}`;
+    if (!ids.length || (key === this._histKey && Date.now() - this._histAt < 300000)) return;
+    this._histKey = key;
     this._histAt = Date.now();
-    const ids = [...new Set(this._rooms().flatMap((r) => [].concat(r.entity || [], r.humidity || [])))];
-    if (!ids.length) return;
     try {
       const res = await h.callWS({ type: "history/history_during_period", entity_ids: ids, minimal_response: true,
         no_attributes: true, start_time: new Date(Date.now() - c.trend_minutes * 60000).toISOString() });
@@ -1403,43 +1528,118 @@ class ThermostripFloorplan extends HTMLElement {
         const first = (list || []).map((x) => Number(x.s)).find(Number.isFinite);
         if (first !== undefined) t[id] = first;
       }
+      if (key !== this._histKey) return;
       this._trend = t;
       this._render();
     } catch (e) { /* history unavailable: no arrows */ }
+  }
+  // The sensors on show, for the temperature or humidity view.
+  _sensors(hum) {
+    const c = this._config;
+    return [...new Set([...this._rooms().flatMap((r) => [].concat((hum ? r.humidity : r.entity) || [])),
+      ...[].concat((hum ? c.outside_humidity : c.outside) || [])])];
+  }
+  _raw(ids, start) {
+    return !ids.length ? {} : this._hass.callWS({ type: "history/history_during_period", entity_ids: ids, minimal_response: true,
+      no_attributes: true, start_time: new Date(start).toISOString() });
+  }
+  // Saved statistics are far smaller than every recorded change. Empty where a sensor has none, or on older versions.
+  async _stats(ids, start, period, types) {
+    try {
+      return await this._hass.callWS({ type: "recorder/statistics_during_period", statistic_ids: ids, period, types,
+        start_time: new Date(start).toISOString() }) || {};
+    } catch (e) { return {}; }
   }
   // Each sensor's low and high over the last 24 hours, for the bars. Refreshed every 10 minutes;
   // the current reading stretches the bar in between.
   async _dayRange() {
     const c = this._config, h = this._hass;
     if (!c || !h?.callWS || c.view === "plan") return;
-    const hum = this._mode === "hum";
-    const ids = [...new Set([...this._rooms().flatMap((r) => [].concat((hum ? r.humidity : r.entity) || [])),
-      ...[].concat((hum ? c.outside_humidity : c.outside) || [])])];
+    const ids = this._sensors(this._mode === "hum");
     const key = ids.join();
     this._dayAt = this._dayAt || {};
     if (!ids.length || Date.now() - (this._dayAt[key] || 0) < 600000) return;
     this._dayAt[key] = Date.now();
     try {
-      const res = await h.callWS({ type: "history/history_during_period", entity_ids: ids, minimal_response: true,
-        no_attributes: true, start_time: new Date(Date.now() - 86400000).toISOString() });
+      // Whole hours from statistics, then every change since the hour before this one, as the newest hour isn't saved yet.
+      const now = Date.now(), hour = 3600000, from = now - 24 * hour, recent = Math.floor(now / hour) * hour - hour;
+      const stats = await this._stats(ids, from, "hour", ["min", "max"]);
+      const has = ids.filter((id) => stats[id]?.length), rest = ids.filter((id) => !stats[id]?.length);
+      const [late, full] = await Promise.all([this._raw(has, recent), this._raw(rest, from)]);
       const day = { ...this._day };
-      for (const [id, list] of Object.entries(res || {})) {
-        let lo = Infinity, hi = -Infinity;
-        for (const x of list || []) {
-          const v = num(x.s);
-          if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-        }
-        if (lo <= hi) day[id] = { lo, hi };
+      for (const id of ids) {
+        const seen = [...(stats[id] || []).flatMap((x) => [num(x.min), num(x.max)]),
+          ...((late || {})[id] || (full || {})[id] || []).map((x) => num(x.s))].filter(Number.isFinite);
+        if (seen.length) day[id] = { lo: seen.reduce((a, b) => Math.min(a, b)), hi: seen.reduce((a, b) => Math.max(a, b)) };
       }
       this._day = day;
       this._render();
     } catch (e) { /* history unavailable: dots only */ }
   }
+  // Timeline: minutes is 0 for now, or negative for that long ago.
+  _goTo(minutes) {
+    // The heading gets shorter in the past; holding its height keeps the slider still.
+    const top = this.shadowRoot.querySelector(".top");
+    if (!this._at) top.style.minHeight = `${top.offsetHeight}px`;
+    if (!minutes) top.style.minHeight = "";
+    this._at = minutes ? Date.now() + minutes * 60000 : null;
+    const input = this.shadowRoot.querySelector(".time input");
+    if (Number(input.value) !== minutes) input.value = minutes;
+    // Back to now by itself, so a wall tablet is never left showing old readings.
+    clearTimeout(this._back);
+    if (this._at) { this._back = setTimeout(() => this._goTo(0), 120000); this._loadPast(); }
+    this._render();
+  }
+  // Five-minute averages for the last day, fetched the first time the timeline is used.
+  async _loadPast() {
+    const ids = this._sensors(this._mode === "hum"), key = ids.join();
+    this._pastAt = this._pastAt || {};
+    if (!ids.length || Date.now() - (this._pastAt[key] || 0) < 600000) return;
+    this._pastAt[key] = Date.now();
+    this._loading = true;
+    this._timeLabel();
+    const from = Date.now() - 25 * 3600000;
+    try {
+      const stats = await this._stats(ids, from, "5minute", ["mean"]);
+      const raw = await this._raw(ids.filter((id) => !stats[id]?.length), from);
+      const past = { ...this._past };
+      for (const id of ids) past[id] = stats[id]?.length
+        // A gap in the averages means the sensor was away, so each one only counts for a while.
+        ? { keep: 1200000, list: stats[id].map((x) => [new Date(x.start).getTime(), num(x.mean)]) }
+        : { keep: Infinity, list: ((raw || {})[id] || []).map((x) => [(x.lu ?? x.lc) * 1000, num(x.s)]) };
+      this._past = past;
+    } catch (e) { this._pastAt[key] = 0; }
+    this._loading = false;
+    this._render();
+  }
+  _then(id) {
+    const p = this._past?.[id];
+    for (let i = (p?.list.length || 0) - 1; i >= 0; i--) {
+      const [t, v] = p.list[i];
+      if (t <= this._at) return this._at - t <= p.keep ? v : NaN;
+    }
+    return NaN;
+  }
+  _timeLabel() {
+    const el = this.shadowRoot?.querySelector(".time");
+    if (!el) return;
+    this.shadowRoot.querySelector("ha-card").classList.toggle("past", !!this._at);
+    el.querySelector("button").disabled = !this._at;
+    let text = "Now";
+    if (this._at) {
+      const l = this._hass.locale || {}, at = new Date(this._at);
+      const time = at.toLocaleTimeString(l.language, { hour: "numeric", minute: "2-digit",
+        ...(l.time_format === "12" || l.time_format === "24" ? { hour12: l.time_format === "12" } : {}) });
+      text = this._loading ? "Loading…" : `${at.toDateString() === new Date().toDateString() ? "Today" : "Yesterday"} ${time}`;
+    }
+    el.querySelector(".when").textContent = text;
+    el.querySelector("input").setAttribute("aria-valuetext", text);
+  }
   // Ends of the colour scale: fixed, or a margin either side of the coldest and hottest rooms.
   _scale(hum) {
     const c = this._config, fixed = hum ? [c.humidity_min, c.humidity_max] : [c.min, c.max];
     if (c.scale !== "auto") return fixed;
-    const now = this._rooms().map((r) => this._read(hum ? r.humidity : r.entity))
+    const now = this._rooms().map((r) => this._read(hum ? r.humidity : r.entity, true))
       .filter(({ v, st }) => Number.isFinite(v) && !(c.stale_minutes && Date.now() - new Date(st.last_updated).getTime() > c.stale_minutes * 60000))
       .map(({ v }) => v);
     if (!now.length) return fixed;
@@ -1472,13 +1672,15 @@ class ThermostripFloorplan extends HTMLElement {
     }
     // The plan's colour scale, stretched when a reading falls outside it.
     const x0 = Math.min(lo, ...rows.map((x) => Math.floor(x.a))), x1 = Math.max(hi, ...rows.map((x) => Math.ceil(x.b)));
-    const pct = (v) => ((v - x0) / (x1 - x0)) * 100;
-    const colour = (v) => stopColour(stops, (v - lo) / (hi - lo));
+    const pct = (v) => ((v - x0) / (x1 - x0 || 1)) * 100;
+    const colour = (v) => stopColour(stops, (v - lo) / (hi - lo || 1));
     // Hottest or coolest first, then rooms with old or no readings; or the order they're listed in. Outside is always last.
     const rank = (x) => (!x.live ? 2 : x.stale ? 1 : 0);
+    // Rows keep their places while the timeline moves.
+    if (this._at) for (const x of rows) x.keep = Number(x.el.style.order) || 0;
     const manual = c.bars_sort === "manual", up = c.bars_sort === "coolest" ? -1 : 1;
     const heads = [...this.shadowRoot.querySelectorAll(".bg")];
-    const sorted = rows.sort((p, q) => p.out - q.out || (c.bars_group || manual ? p.level - q.level || 0 : 0)
+    const sorted = rows.sort((p, q) => this._at ? p.keep - q.keep : p.out - q.out || (c.bars_group || manual ? p.level - q.level || 0 : 0)
       || (manual ? p.room - q.room : rank(p) - rank(q) || (q.v - p.v) * up) || 0);
     for (const g of heads) {
       const first = sorted.findIndex((x) => x.level === Number(g.dataset.g));
@@ -1499,31 +1701,35 @@ class ThermostripFloorplan extends HTMLElement {
       }
       dot.style.display = live ? "" : "none";
       if (live) dot.style.left = `${pct(v)}%`;
-      const f = (n) => this._fmt(n, unit);
+      const f = (n) => deg(n, unit);
       el.querySelector(".l24 span").textContent = day ? f(a) : "";
       el.querySelector(".h24 span").textContent = day ? f(b) : "";
-      el.querySelector(".cur").textContent = live ? f(v) + this._arrow(x.id, v) : "–";
+      el.querySelector(".cur").textContent = live ? f(v) + this._arrow(x.id, v, hum) : "–";
       const ac = x.out || c.show_ac === false ? null : this._ac(r);
       const g = el.querySelector(".rac");
       g.textContent = ac ? AC_GLYPH[ac] || "" : "";
       g.style.color = ac ? MODE_COLOR[ac] || "" : "";
       el.setAttribute("aria-label", `${r.name}: ${live ? f(v) : "no reading"}${day ? `, ${f(a)} to ${f(b)} in the last 24 hours` : ""}`);
     });
-    this.shadowRoot.querySelector(".ax .t").innerHTML = [x0, (x0 + x1) / 2, x1].map((v) => `<span>${this._fmt(v, unit)}</span>`).join("");
+    this.shadowRoot.querySelector(".ax .t").innerHTML = [x0, (x0 + x1) / 2, x1].map((v) => `<span>${deg(v, unit)}</span>`).join("");
   }
-  _arrow(id, v) {
+  _arrow(id, v, hum) {
     const from = this._trend[id];
-    if (this._config.show_trend === false || from === undefined || !Number.isFinite(v)) return "";
+    if (this._at || this._config.show_trend === false || from === undefined || !Number.isFinite(v)) return "";
     const d = v - from;
-    return Math.abs(d) < this._config.trend_threshold ? "" : d > 0 ? " ↑" : " ↓";
+    return Math.abs(d) < (hum ? this._config.humidity_trend_threshold : this._config.trend_threshold) ? "" : d > 0 ? " ↑" : " ↓";
   }
+  _open(room) { return this._at ? [] : [].concat(room.windows || []).filter((id) => this._hass.states[id]?.state === "on"); }
   _ac(room) {
+    if (this._at) return null;
     for (const item of [].concat(room.climate || [])) {
       const e = typeof item === "string" ? { entity: item } : item;
       const st = this._hass.states[e.entity];
       if (!st || st.state === "off") continue;
       if (e.zone && this._hass.states[e.zone]?.state !== "on") continue;
-      const mode = (ACTION[st.attributes.hvac_action] || [])[1];
+      // Units that don't report what they're doing count as running in the mode they're set to.
+      const action = st.attributes.hvac_action;
+      const mode = action ? (ACTION[action] || [])[1] : AC_GLYPH[st.state] && st.state;
       if (mode) return mode;
     }
     return null;
@@ -1543,12 +1749,13 @@ class ThermostripFloorplan extends HTMLElement {
         const pad = 4;
         const rooms = rs.map((r, ri) => {
           const [x, y, w, hh] = r.rect;
-          return `<g class="room" data-l="${li}" data-r="${ri}">
+          const opens = r.entity || r.humidity || [].concat(r.windows || []).length || [].concat(r.climate || []).length;
+          return `<g class="room${opens ? "" : " blank"}" data-l="${li}" data-r="${ri}"${opens ? ' role="button" tabindex="0"' : ""}>
             <rect x="${x}" y="${y}" width="${w}" height="${hh}" rx="6"/>
             ${planText(r, PLAN_TEXT[c.text_size] || 1)}</g>`;
         }).join("");
         return `<div class="lvl" style="flex:${x1 - x0} 1 0"><div class="ln">${esc(lv.name)}</div>
-          <svg viewBox="${x0 - pad} ${y0 - pad} ${x1 - x0 + pad * 2} ${y1 - y0 + pad * 2}">${rooms}</svg></div>`;
+          <svg viewBox="${x0 - pad} ${y0 - pad} ${x1 - x0 + pad * 2} ${y1 - y0 + pad * 2}">${rooms}<rect class="hot" rx="6" hidden/></svg></div>`;
       }).join("");
       this.shadowRoot.innerHTML = `<style>
         ha-card { padding: 14px 14px 12px; }
@@ -1567,7 +1774,11 @@ class ThermostripFloorplan extends HTMLElement {
         svg { width: 100%; height: auto; display: block; overflow: visible; }
         .room { cursor: pointer; }
         .room rect { fill: rgba(var(--rgb-primary-text-color, 128,128,128), 0.06); stroke: var(--card-background-color, #fff); stroke-width: 3; transition: fill 0.6s; }
-        .room.hot rect { stroke: var(--primary-text-color); stroke-width: 3.5; }
+        .room.blank { cursor: default; }
+        .room:focus { outline: none; }
+        .room:focus-visible rect { stroke: var(--primary-color); }
+        /* Marks the hottest area. Drawn after every area, so a neighbour never covers an edge. */
+        .hot { fill: none; stroke: var(--primary-text-color); stroke-width: 3.5; pointer-events: none; }
         .room.stale .tv { opacity: 0.4; }
         text { text-anchor: middle; dominant-baseline: middle; fill: var(--primary-text-color); pointer-events: none; }
         .nm { opacity: 0.75; }
@@ -1575,11 +1786,27 @@ class ThermostripFloorplan extends HTMLElement {
         .age { fill: var(--secondary-text-color); }
         .ac { font-weight: 700; }
         .room.none .nm { opacity: 0.4; }
+        .win path { fill: none; stroke: var(--secondary-text-color); stroke-width: 2; stroke-linejoin: round; }
+        /* Open while that area's AC is running. */
+        .win.waste path { stroke: #e8b10c; stroke-width: 2.6; }
+        .win.waste { animation: waste 1.8s ease-in-out infinite; }
+        @keyframes waste { 50% { opacity: 0.45; } }
+        @media (prefers-reduced-motion: reduce) { .win.waste { animation: none; } }
+        .sum .warn { color: var(--warning-color, #e8b10c); font-weight: 500; }
+        .time { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 13px; color: var(--secondary-text-color); }
+        .time input { flex: 1; min-width: 0; height: 28px; margin: 0; accent-color: var(--primary-color); cursor: pointer; }
+        .time .when { min-width: 9.5em; text-align: right; font-variant-numeric: tabular-nums; }
+        .time button { border: 0; border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; color: var(--primary-text-color);
+          background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.08); }
+        /* Keeps its place while hidden, so the slider doesn't change width under a finger. */
+        .time button:disabled { visibility: hidden; }
+        .past .time .when { color: var(--primary-color); font-weight: 600; }
         [hidden] { display: none !important; }
         .bars { display: flex; flex-direction: column; container-type: inline-size; font-size: var(--bt, 14px); }
         .pbox:not([hidden]) ~ .bars { margin-top: 18px; }
         /* Phones: levels one under the other, so rooms stay big enough to read and tap. */
-        @container plan (max-width: 420px) { .plans { flex-direction: column; } .lvl { flex: none !important; width: 100%; } }
+        @container plan (max-width: 420px) { .plans { flex-direction: column; } .lvl { flex: none !important; width: 100%; }
+          .time { flex-wrap: wrap; gap: 2px 10px; } .time input { flex: 1 0 100%; } .time .when { flex: 1; text-align: left; } }
         /* Double width: the bars sit beside the plan. */
         @container plan (min-width: 690px) {
           .main.both { display: grid; grid-template-columns: 3fr 2fr; gap: 28px; align-items: center; }
@@ -1616,12 +1843,19 @@ class ThermostripFloorplan extends HTMLElement {
       </style><ha-card><div class="top"><div class="title">${esc(c.title)}</div>
         <div class="right"><div class="sum"></div>${hasHum ? `<div class="seg"><button data-m="temp">Temperature</button><button data-m="hum">Humidity</button></div>` : ""}</div></div>
         <div class="pwide"><div class="main ${esc(c.view)}"><div class="pbox"><div class="plans">${levels}</div>
-        <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div></div>
+        <div class="scale"><span class="lo"></span><div class="bar"></div><span class="hi"></span></div>
+        ${c.show_timeline ? `<div class="time"><input type="range" min="-1440" max="0" step="5" value="0" aria-label="Time, over the last 24 hours"><span class="when"></span><button type="button">Now</button></div>` : ""}</div>
         ${c.view === "plan" ? "" : `<div class="bars"><div class="bh">Last 24 hours</div>${this._barRows()}
           <div class="ax"><div class="t"></div></div></div>`}</div></div></ha-card>`;
       if (c.view === "bars") this.shadowRoot.querySelector(".pbox").hidden = true;
       this.style.setProperty("--bt", { large: "16px", extra_large: "19px" }[c.text_size] || "14px");
-      this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); this._dayRange(); }));
+      this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); this._dayRange(); if (this._at) this._loadPast(); }));
+      const time = this.shadowRoot.querySelector(".time input");
+      this._at = null;
+      if (time) {
+        time.addEventListener("input", () => this._goTo(Number(time.value)));
+        this.shadowRoot.querySelector(".time button").addEventListener("click", () => this._goTo(0));
+      }
       // Tap: where the reading comes from. That is the sensor's history, or the AC's controls when the AC
       // itself is taking the reading. Rooms with no sensor open their AC. Hold opens the other one.
       const open = (id) => id && this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: id }, bubbles: true, composed: true }));
@@ -1640,13 +1874,15 @@ class ThermostripFloorplan extends HTMLElement {
         const s = sensor(r), src = sourceAc(r), a = src || ac(r);
         const acFirst = c.tap === "climate" || (c.tap !== "sensor" && !!src);
         const [tap, hold] = acFirst ? [a, s] : [s, a];
-        return { tap: tap || hold, hold: hold || tap };
+        const window = [].concat(r.windows || [])[0];
+        return { tap: tap || hold || window, hold: hold || tap || window };
       };
       this.shadowRoot.querySelectorAll(".room, .rb").forEach((g) => {
         const r = g.dataset.out !== undefined ? { entity: c.outside, humidity: c.outside_humidity } : c.levels[g.dataset.l].rooms[g.dataset.r];
-        g.addEventListener("keydown", (e) => { if (e.key === "Enter") open(targets(r).tap); });
+        g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(targets(r).tap); } });
+        g.addEventListener("contextmenu", (e) => e.preventDefault());
         let timer, held = false;
-        g.addEventListener("pointerdown", () => { held = false; timer = setTimeout(() => { held = true; open(targets(r).hold); }, 500); });
+        g.addEventListener("pointerdown", (e) => { held = false; if (!e.button) timer = setTimeout(() => { held = true; open(targets(r).hold); }, 500); });
         for (const ev of ["pointerup", "pointerleave", "pointercancel"]) g.addEventListener(ev, () => clearTimeout(timer));
         g.addEventListener("click", () => {
           if (held) return;
@@ -1662,7 +1898,9 @@ class ThermostripFloorplan extends HTMLElement {
     this.shadowRoot.querySelector(".hi").textContent = `${hi}${unit}`;
     this.shadowRoot.querySelector(".bar").style.background =
       `linear-gradient(90deg, ${stops.map(([p, col]) => `rgb(${col.join(",")}) ${p * 100}%`).join(",")})`;
+    this._timeLabel();
     let top = null;
+    const waste = [];
     for (const g of this.shadowRoot.querySelectorAll(".room")) {
       const r = c.levels[g.dataset.l].rooms[g.dataset.r];
       const src = hum ? r.humidity : r.entity;
@@ -1671,53 +1909,66 @@ class ThermostripFloorplan extends HTMLElement {
       const stale = Number.isFinite(v) && c.stale_minutes && age > c.stale_minutes * 60000;
       g.classList.toggle("none", !src);
       g.classList.toggle("stale", !!stale);
-      g.querySelector(".tv").textContent = !src ? "" : Number.isFinite(v) ? this._fmt(v, unit) + this._arrow(id, v) : "–";
+      g.querySelector(".tv").textContent = !src ? "" : Number.isFinite(v) ? deg(v, unit) + this._arrow(id, v, hum) : "–";
       g.querySelector(".age").textContent = stale ? ago(age) : "";
-      const ac = c.show_ac === false ? null : this._ac(r);
+      const running = this._ac(r), open = this._open(r).length > 0;
+      const win = g.querySelector(".win");
+      win.toggleAttribute("hidden", !open);
+      win.classList.toggle("waste", open && !!running);
+      if (open && running) waste.push(r.name || "An area");
+      const ac = c.show_ac === false ? null : running;
       const acEl = g.querySelector(".ac");
       acEl.textContent = ac ? AC_GLYPH[ac] || "" : "";
       acEl.style.fill = ac ? MODE_COLOR[ac] || "" : "";
       const rect = g.querySelector("rect");
       if (Number.isFinite(v) && !stale) {
-        rect.style.fill = `color-mix(in srgb, ${stopColour(stops, (v - lo) / (hi - lo))} ${c.strength ?? 55}%, transparent)`;
+        rect.style.fill = `color-mix(in srgb, ${stopColour(stops, (v - lo) / (hi - lo || 1))} ${c.strength ?? 55}%, transparent)`;
         if (r.hottest !== false && (!top || v > top.v)) top = { v, name: r.name, g };
       } else rect.style.fill = "";
-      g.classList.remove("hot");
+      g.setAttribute("aria-label", `${r.name || "Area"}${src ? `: ${Number.isFinite(v) ? deg(v, unit) : "no reading"}` : ""}${open ? `, open${running ? " while the AC is on" : ""}` : ""}`);
     }
     if (c.view !== "plan") this._bars(hum, lo, hi, stops, unit);
-    if (top) top.g.classList.add("hot");
+    this.shadowRoot.querySelectorAll(".hot").forEach((m) => m.toggleAttribute("hidden", true));
+    if (top && c.mark_hottest !== false) {
+      const mark = top.g.parentNode.querySelector(".hot");
+      c.levels[top.g.dataset.l].rooms[top.g.dataset.r].rect.forEach((n, i) => mark.setAttribute(["x", "y", "width", "height"][i], n));
+      mark.toggleAttribute("hidden", false);
+    }
     const parts = [];
-    if (top) parts.push(`${hum ? "Most humid" : "Hottest"} <b>${esc(top.name)} ${this._fmt(top.v, unit)}</b>`);
+    if (top) parts.push(`${hum ? "Most humid" : "Hottest"} <b>${esc(top.name)} ${deg(top.v, unit)}</b>`);
     const out = hum ? c.outside_humidity : c.outside;
     if (out) {
       const o = this._read(out);
-      if (Number.isFinite(o.v)) parts.push(`Outside <b>${this._fmt(o.v, unit)}</b>`);
+      if (Number.isFinite(o.v)) parts.push(`Outside <b>${deg(o.v, unit)}</b>`);
     }
+    if (waste.length) parts.push(`<span class="warn">Open with the AC on: ${esc(waste.join(", "))}</span>`);
     this.shadowRoot.querySelector(".sum").innerHTML = parts.join(" &nbsp;·&nbsp; ");
   }
 }
 // ---------------------------------------------------------------- floor plan editor
 const PLAN_DEFAULTS = { view: "plan", bars_sort: "hottest", bars_group: false, bars_outside: true, text_size: "medium", scale: "fixed", scale_margin: 5, min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120,
-  trend_minutes: 30, trend_threshold: 0.3, show_trend: true, show_ac: true, tap: "auto", strength: 55 };
+  trend_minutes: 30, trend_threshold: 0.3, humidity_trend_threshold: 2, show_timeline: false, show_trend: true, show_ac: true, tap: "auto", strength: 55, mark_hottest: true };
 const PLAN_LABELS = {
   title: "Title", view: "Show", bars_sort: "Order of the bars", bars_group: "Group the bars by floor, with headings", bars_outside: "Include outside in the bars", text_size: "Text size", scale: "Colour scale", scale_margin: "Margin past the coldest and hottest areas", min: "Scale starts at", max: "Scale ends at",
   outside: "Outside temperature", outside_humidity: "Outside humidity",
   humidity_min: "Humidity scale starts at", humidity_max: "Humidity scale ends at", strength: "Colour strength",
   show_ac: "Show where the AC is running", show_trend: "Show rising and falling arrows",
-  trend_minutes: "Arrow compares with this long ago", trend_threshold: "Smallest change that shows an arrow",
-  stale_minutes: "Fade a reading after this long without an update", tap: "Tapping an area opens",
+  trend_minutes: "Arrow compares with this long ago", trend_threshold: "Smallest temperature change for an arrow", humidity_trend_threshold: "Smallest humidity change for an arrow",
+  show_timeline: "Timeline under the plan, to look back over 24 hours", windows: "Windows and doors (marked while open)",
+  stale_minutes: "Fade a reading that hasn't changed for this long (0 never)", tap: "Tapping an area opens",
   name: "Name", entity: "Temperature (the first one with a reading is used)", humidity: "Humidity",
-  hottest: "Can be marked as the hottest area", x: "Left", y: "Top", w: "Width", h: "Height",
+  mark_hottest: "Outline the hottest or most humid area", hottest: "Can count as the hottest area", x: "Left", y: "Top", w: "Width", h: "Height",
 };
 const box = (extra) => ({ number: { mode: "box", step: 1, ...extra } });
 const sensorPick = (device_class, multiple) => ({ entity: { multiple, filter: [{ domain: "sensor", device_class }] } });
 const section = (title, schema) => ({ type: "expandable", name: "", flatten: true, title, schema });
-const planSchema = (bars, auto) => [
+const planSchema = (bars, auto, timeline) => [
   { type: "grid", name: "", schema: [
     { name: "title", selector: { text: {} } },
     { name: "view", selector: { select: { mode: "dropdown", options: [
       { value: "plan", label: "Floor plan" }, { value: "both", label: "Floor plan with 24-hour bars" }, { value: "bars", label: "24-hour bars only" }] } } },
   ] },
+  ...(timeline ? [{ name: "show_timeline", selector: { boolean: {} } }] : []),
   section("Text and colours", [
     { name: "text_size", selector: { select: { mode: "dropdown", options: [
       { value: "medium", label: "Standard" }, { value: "large", label: "Large" }, { value: "extra_large", label: "Extra large" }] } } },
@@ -1731,6 +1982,7 @@ const planSchema = (bars, auto) => [
       ] },
     ]),
     { name: "strength", selector: { number: { mode: "slider", min: 10, max: 100, step: 5, unit_of_measurement: "%" } } },
+    { name: "mark_hottest", selector: { boolean: {} } },
   ]),
   section("Outside sensors", [
     { name: "outside", selector: sensorPick("temperature", false) },
@@ -1742,6 +1994,7 @@ const planSchema = (bars, auto) => [
     { type: "grid", name: "", schema: [
       { name: "trend_minutes", selector: box({ min: 5, unit_of_measurement: "min" }) },
       { name: "trend_threshold", selector: box({ min: 0.1, step: 0.1, unit_of_measurement: "°" }) },
+      { name: "humidity_trend_threshold", selector: box({ min: 0.5, step: 0.5, unit_of_measurement: "%" }) },
     ] },
     { name: "stale_minutes", selector: box({ min: 0, unit_of_measurement: "min" }) },
     { name: "tap", selector: { select: { mode: "dropdown", options: [
@@ -1760,6 +2013,7 @@ const roomSchema = (acs, bars) => [
   { name: "name", selector: { text: {} } },
   { name: "entity", selector: sensorPick("temperature", true) },
   { name: "humidity", selector: sensorPick("humidity", true) },
+  { name: "windows", selector: { entity: { multiple: true, filter: [{ domain: "binary_sensor", device_class: ["window", "door", "garage_door", "opening"] }] } } },
   // One row per AC, and an empty one for adding another.
   section(acs > 1 ? `AC (${acs})` : "AC", Array.from({ length: acs + 1 }, (_, i) => ({ type: "grid", name: "", schema: [
     { name: `ac_${i}`, hint: i ? "Another AC" : "AC", selector: { entity: { filter: [{ domain: "climate" }] } } },
@@ -1773,7 +2027,7 @@ const roomSchema = (acs, bars) => [
   ...(bars ? [{ name: "bars", hint: "Include in the bars", selector: { boolean: {} } }] : []),
 ];
 const roomToForm = (r) => {
-  const d = { name: r.name || "", entity: [].concat(r.entity || []), humidity: [].concat(r.humidity || []), hottest: r.hottest !== false, bars: r.bars !== false };
+  const d = { name: r.name || "", entity: [].concat(r.entity || []), humidity: [].concat(r.humidity || []), windows: [].concat(r.windows || []), hottest: r.hottest !== false, bars: r.bars !== false };
   [d.x, d.y, d.w, d.h] = r.rect || [0, 0, 150, 150];
   [].concat(r.climate || []).forEach((e, i) => {
     d[`ac_${i}`] = typeof e === "string" ? e : e.entity;
@@ -1784,7 +2038,7 @@ const roomToForm = (r) => {
 // Back to the card's config. Anything the form doesn't know about is kept.
 const formToRoom = (d, old) => {
   const r = { ...old, name: d.name || "" };
-  for (const k of ["entity", "humidity"]) {
+  for (const k of ["entity", "humidity", "windows"]) {
     const list = [].concat(d[k] || []).filter(Boolean);
     if (list.length) r[k] = list.length === 1 ? list[0] : list; else delete r[k];
   }
@@ -2169,16 +2423,10 @@ class ThermostripFloorplanEditor extends HTMLElement {
       this._stale = false;
       this._build();
     }
-    const fill = (f, schema, data) => {
-      f.hass = h;
-      const key = JSON.stringify(schema);
-      if (f._key !== key) { f._key = key; f.schema = schema; }
-      const dk = JSON.stringify(data);
-      if (f._data !== dk) { f._data = dk; f.data = data; }
-    };
+    const fill = (f, schema, data) => fillForm(f, h, schema, data);
     const { levels: _l, type: _t, ...general } = c;
     const bars = !!c.view && c.view !== "plan";
-    fill(this._general, planSchema(bars, c.scale === "auto"), { ...PLAN_DEFAULTS, ...general });
+    fill(this._general, planSchema(bars, c.scale === "auto", c.view !== "bars"), { ...PLAN_DEFAULTS, ...general });
     this._levelForms.forEach((f, i) => fill(f, [{ name: "name", hint: "Floor", selector: { text: {} } },
       ...(bars ? [{ name: "bars", hint: "Include this floor in the bars", selector: { boolean: {} } }] : [])],
       { name: levels[i].name || "", bars: levels[i].bars !== false }));

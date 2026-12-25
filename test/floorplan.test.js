@@ -1,0 +1,178 @@
+const test = require("node:test"), assert = require("node:assert/strict");
+const { setup, settle, climate, sensor, has, NOW } = require("./helpers");
+
+const levels = () => [
+  { name: "Down", rooms: [
+    { name: "Living", rect: [0, 0, 150, 150], entity: "sensor.a", humidity: "sensor.h", climate: "climate.x", windows: ["binary_sensor.w"] },
+    { name: "Entry", rect: [150, 20, 100, 130] },
+    { name: "Kitchen", rect: [0, 150, 150, 100], entity: "sensor.b" }] },
+  { name: "Up", rooms: [{ name: "Bed", rect: [0, 0, 150, 150], entity: ["sensor.gone", "sensor.c"] }] }];
+
+const make = (config = {}, more = {}) => {
+  const t = setup();
+  t.house.states = { "sensor.a": sensor(23.2), "sensor.b": sensor(20.04), "sensor.c": sensor(21), "sensor.h": sensor(50), "sensor.o": sensor(15),
+    "climate.x": climate(), "binary_sensor.w": { state: "off", attributes: {} }, ...more };
+  if (config.answer) t.house.answer = config.answer;
+  delete config.answer;
+  t.plan = t.add("thermostrip-floorplan", { title: "House", outside: "sensor.o", levels: levels(), ...config });
+  t.all = (q) => [...t.plan.shadowRoot.querySelectorAll(q)];
+  t.text = (q) => t.all(q)[0].textContent;
+  t.marks = () => t.all("svg > .hot").filter((m) => !m.hasAttribute("hidden"));
+  t.at = (minutes) => { const i = t.all(".time input")[0]; i.value = String(minutes); i.dispatchEvent(new t.w.Event("input")); };
+  return t;
+};
+
+test("one outline, drawn over its neighbours, that moves and can be turned off", () => {
+  const t = make();
+  assert.equal(t.marks().length, 1);
+  assert.equal(t.marks()[0], t.marks()[0].parentNode.lastElementChild);
+  t.house.set({ "sensor.c": sensor(26) });
+  assert.equal(t.marks()[0].parentNode, t.all("svg")[1]);
+  assert.match(t.text(".sum"), /Hottest Bed 26°/);
+  t.plan.setConfig({ levels: levels(), mark_hottest: false });
+  assert.equal(t.marks().length, 0);
+  assert.match(t.text(".sum"), /Hottest/);
+});
+
+test("readings: whole numbers without .0, first sensor with a reading, old ones fade", () => {
+  const t = make({}, { "sensor.b": sensor(20.04), "sensor.a": sensor(30, 3) });
+  assert.deepEqual(t.all(".tv").map((x) => x.textContent), ["30°", "", "20°", "21°"]);
+  assert(has(t.all(".room")[0], "stale"));
+  assert.match(t.text(".sum"), /Hottest Bed/);
+});
+
+test("AC marker, also for a unit that doesn't say what it is doing", () => {
+  assert.equal(make().all(".ac")[0].textContent !== "", true);
+  assert.equal(make({}, { "climate.x": climate("cool", { hvac_action: undefined }) }).all(".ac")[0].textContent !== "", true);
+  assert.equal(make({}, { "climate.x": climate("off", { hvac_action: "off" }) }).all(".ac")[0].textContent, "");
+});
+
+test("an open window is marked, and warned about only while the AC runs", () => {
+  const t = make(), win = () => t.all(".win")[0];
+  assert(win().hasAttribute("hidden"));
+  t.house.set({ "binary_sensor.w": { state: "on", attributes: {} } });
+  assert(!win().hasAttribute("hidden") && has(win(), "waste"));
+  assert.match(t.text(".sum"), /Open with the AC on: Living/);
+  t.house.set({ "climate.x": climate("off", { hvac_action: "off" }) });
+  assert(!win().hasAttribute("hidden") && !has(win(), "waste"));
+  assert.doesNotMatch(t.text(".sum"), /Open/);
+  t.house.set({ "binary_sensor.w": { state: "unavailable", attributes: {} } });
+  assert(win().hasAttribute("hidden"));
+});
+
+test("arrows: humidity needs a bigger change than temperature", async () => {
+  const answer = async (q) => (q.type.startsWith("history") ? { "sensor.a": [{ s: "22.5" }], "sensor.h": [{ s: "49" }] } : {});
+  const t = make({ answer });
+  await settle();
+  assert.equal(t.text(".tv"), "23.2° ↑");
+  t.all(".seg button")[1].click();
+  assert.equal(t.text(".tv"), "50%");
+  t.house.set({ "sensor.h": sensor(52) });
+  assert.equal(t.text(".tv"), "52% ↑");
+});
+
+test("areas open with the keyboard, and empty ones aren't in the way", () => {
+  const t = make();
+  let opened;
+  t.plan.addEventListener("hass-more-info", (e) => { opened = e.detail.entityId; });
+  assert.deepEqual(t.all(".room").map((r) => r.hasAttribute("tabindex")), [true, false, true, true]);
+  t.all(".room")[0].dispatchEvent(new t.w.KeyboardEvent("keydown", { key: " " }));
+  assert.equal(opened, "sensor.a");
+});
+
+test("editing doesn't ask for history again", () => {
+  const t = make(), before = t.house.asked.length;
+  for (let i = 0; i < 20; i++) { t.plan.setConfig({ levels: levels(), title: `T${i}` }); t.plan.hass = t.house.hass(); }
+  assert.equal(t.house.asked.length, before);
+});
+
+test("bars use statistics, with every change only for recent hours or sensors without any", async () => {
+  const answer = async (q) => (q.type.startsWith("recorder")
+    ? { "sensor.a": [{ start: NOW - 5 * 36e5, min: 18, max: 25 }] }
+    : q.entity_ids.includes("sensor.a") ? { "sensor.a": [{ s: "26.5" }, { s: "unavailable" }] } : { "sensor.b": [{ s: "17" }, { s: "22" }] });
+  const t = make({ view: "both", show_trend: false, answer });
+  await settle();
+  const row = (name) => t.all(".rb").find((r) => r.querySelector(".n").textContent === name);
+  assert.deepEqual([row("Living"), row("Kitchen")].map((r) => [r.querySelector(".l24").textContent, r.querySelector(".h24").textContent]), [["18°", "26.5°"], ["17°", "22°"]]);
+  const [stats, recent, full] = t.house.asked;
+  assert.equal(stats.period, "hour");
+  assert.deepEqual([...recent.entity_ids], ["sensor.a"]);
+  assert(NOW - new Date(recent.start_time) < 2 * 36e5);
+  assert(!full.entity_ids.includes("sensor.a") && NOW - new Date(full.start_time) === 24 * 36e5);
+});
+
+test("bars still work when statistics are refused", async () => {
+  const answer = async (q) => { if (q.type.startsWith("recorder")) throw new Error("unknown command"); return { "sensor.a": [{ s: "19" }] }; };
+  const t = make({ view: "bars", show_trend: false, answer });
+  await settle();
+  assert.equal(t.all(".rb").find((r) => /Living/.test(r.textContent)).querySelector(".l24").textContent, "19°");
+});
+
+const past = async (q) => (q.type.startsWith("recorder") && q.period === "5minute"
+  ? { "sensor.a": [{ start: NOW - 120 * 6e4, mean: 19 }, { start: NOW - 60 * 6e4, mean: 28 }], "sensor.o": [{ start: NOW - 60 * 6e4, mean: 9 }] }
+  : q.type.startsWith("history") && q.entity_ids.includes("sensor.c") ? { "sensor.c": [{ s: "24", lu: (NOW - 20 * 36e5) / 1000 }] } : {});
+
+test("no timeline unless asked for", () => assert.equal(make().all(".time").length, 0));
+
+test("the timeline shows the past, plainly labelled, and comes back to now", async () => {
+  const t = make({ show_timeline: true, show_trend: false, answer: past }, { "binary_sensor.w": { state: "on", attributes: {} } });
+  assert.equal(t.text(".when"), "Now");
+  assert.equal(t.house.asked.length, 0);
+  t.at(-60);
+  assert.equal(t.text(".when"), "Loading…");
+  await settle();
+  assert.equal(t.text(".when"), "Today 14:02");
+  assert.deepEqual(t.all(".tv").map((x) => x.textContent), ["28°", "", "–", "24°"]);
+  assert.match(t.text(".sum"), /Hottest Living 28°.*Outside 9°$/);
+  assert.equal(t.all(".ac")[0].textContent, "");
+  assert(t.all(".win")[0].hasAttribute("hidden"));
+  t.at(-90); // 30 minutes after an average: the sensor was away
+  assert.equal(t.text(".tv"), "–");
+  t.at(-16 * 60);
+  assert.equal(t.text(".when"), "Yesterday 23:02");
+  t.all(".time button")[0].click();
+  assert.equal(t.text(".when"), "Now");
+  assert.equal(t.text(".tv"), "23.2°");
+});
+
+test("left alone, the timeline goes back to now after two minutes", async () => {
+  const t = make({ show_timeline: true, answer: past });
+  t.at(-60);
+  await t.go(110000);
+  assert.notEqual(t.text(".when"), "Now");
+  await t.go(15000);
+  assert.equal(t.text(".when"), "Now");
+  assert.equal(t.all(".time input")[0].value, "0");
+});
+
+test("bars keep their order while the timeline moves", async () => {
+  const t = make({ view: "both", show_timeline: true, show_trend: false, answer: past });
+  await settle();
+  const order = () => t.all(".rb").map((r) => r.style.order).join();
+  const before = order();
+  t.at(-60);
+  await settle();
+  assert.equal(order(), before);
+});
+
+test("the editor offers and saves the new settings", () => {
+  const t = make(), ed = t.w.document.createElement("thermostrip-floorplan-editor");
+  let saved;
+  ed.addEventListener("config-changed", (e) => { saved = e.detail.config; });
+  t.w.document.body.append(ed);
+  ed.setConfig({ type: "custom:thermostrip-floorplan", levels: levels() });
+  ed.hass = t.house.hass();
+  const form = ed.shadowRoot.querySelector("ha-form"), schema = JSON.stringify(form.schema);
+  for (const name of ["mark_hottest", "show_timeline", "humidity_trend_threshold"]) assert(schema.includes(`"${name}"`), name);
+  form.dispatchEvent(new t.w.CustomEvent("value-changed", { detail: { value: { ...form.data, show_timeline: true } } }));
+  assert.equal(saved.show_timeline, true);
+  assert(!("mark_hottest" in saved));
+  const area = ed.shadowRoot.querySelector("details");
+  area.open = true;
+  area.dispatchEvent(new t.w.Event("toggle"));
+  const room = area.querySelector("ha-form");
+  assert.deepEqual([...room.data.windows], ["binary_sensor.w"]);
+  room.dispatchEvent(new t.w.CustomEvent("value-changed", { detail: { value: { ...room.data, windows: ["binary_sensor.w", "binary_sensor.v"] } } }));
+  assert.deepEqual([...saved.levels[0].rooms[0].windows], ["binary_sensor.w", "binary_sensor.v"]);
+  assert.equal(saved.levels[0].rooms[0].climate[0], "climate.x");
+});

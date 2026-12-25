@@ -1,0 +1,7 @@
+{
+  "name": "ha-thermostrip",
+  "private": true,
+  "description": "Tests only: the card itself is thermostrip.js and needs no build",
+  "scripts": { "test": "node --check thermostrip.js && node --test test/*.test.js" },
+  "devDependencies": { "jsdom": "^26.1.0" }
+}

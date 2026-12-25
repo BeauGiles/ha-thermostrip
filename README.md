@@ -37,7 +37,7 @@ zones:
 
 Pressed buttons are outlined until the unit confirms the change, and the status line says what is being set. If the change fails, or nothing comes back within 30 seconds, the button is marked in red and the card goes back to what the unit reports.
 
-Each part (`header`, `status`, `slider`, `modes`, `fan`, `zones`) takes `show: false` to leave it out, plus the same options as the matching tile feature below.
+Each part (`header`, `status`, `slider`, `modes`, `fan`, `preset`, `swing`, `zones`) takes `show: false` to leave it out, plus the same options as the matching tile feature below. `status`, `preset` and `swing` are left out until you set `show: true`.
 
 ### Width
 
@@ -54,6 +54,8 @@ In a sections view a card is only as wide as its section, so set the section's w
 | `custom:thermostrip-status` | A line like "Cooling to 24° · Med fan", coloured by mode. Can hide itself while idle. |
 | `custom:thermostrip-modes` | Colour-coded mode buttons (Off, Auto, Cool, Heat, Dry, Fan) with labels. Pick and order the modes. Or a dropdown. |
 | `custom:thermostrip-fan` | Fan speed buttons: a spinning fan, the label, and speed bars. Silence and Quiet get a moon. Or a dropdown. |
+| `custom:thermostrip-preset` | Presets such as Eco and Boost, for units that have them. |
+| `custom:thermostrip-swing` | Swing (vane) positions, for units that have them. |
 | `custom:thermostrip-zones` | Zone switches as buttons with a coloured outline. Pulses amber if the unit is on but every zone is off. |
 
 Colours follow the current mode: blue for cool, orange for heat, purple for auto, amber for dry, teal for fan. The slider's fill is lighter in light mode so the number stays readable. Animations respect "reduce motion".
@@ -132,7 +134,7 @@ All features take `size` (`small`, `medium` or `large`), which scales text, icon
 
 | Option | Default | |
 |---|---|---|
-| `min`, `max` | `18`, `28` | Ends of the scale |
+| `min`, `max` | `18`, `28` | Ends of the scale. The target also stays within the unit's own limits |
 | `readout` | `both` | Big numbers above the bar: `both`, `room`, or `off` |
 | `title` | | Title beside the readout (use the header feature instead for more control) |
 | `show_action` | `true` | Show "Cooling", "Idle" and the arrow in the readout |
@@ -157,13 +159,13 @@ All features take `size` (`small`, `medium` or `large`), which scales text, icon
 | `show_fan` | `true` | Include the fan speed |
 | `colour` | `true` | Colour by mode, with a mode icon |
 
-### thermostrip-modes and thermostrip-fan
+### thermostrip-modes, thermostrip-fan, thermostrip-preset and thermostrip-swing
 
 | Option | Default | |
 |---|---|---|
-| `hvac_modes` / `fan_modes` | all | Which to show, in order |
+| `hvac_modes` / `fan_modes` / `preset_modes` / `swing_modes` | all | Which to show, in order |
 | `style` | `icons` | `icons` or `dropdown` |
-| `show_labels` | `true` | Labels go under the icon when there are more than five buttons |
+| `show_labels` | `true` | Labels go under the icon when there are more than five buttons (three for presets and swing) |
 | `labels` | | Rename any of them, for example `labels: {Mid: Medium}` |
 | `animate` | `true` | |
 
@@ -177,10 +179,6 @@ All features take `size` (`small`, `medium` or `large`), which scales text, icon
 | `icons` | | Icon by entity ID |
 | `show_labels` | `true` | |
 | `animate` | `true` | |
-
-## Licence
-
-MIT
 
 ## Floor plan heat map
 
@@ -231,17 +229,21 @@ More floor plan options:
 | `text_size` | `medium` | Room names and readings: `medium`, `large` or `extra_large`. Bigger text shrinks to fit small rooms, and long names wrap |
 | room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
 | room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |
+| room `windows` | | Window or door sensors. An open one is marked on the plan, in amber while that room's AC is running, and the heading names the room |
+| `show_timeline` | `false` | A slider under the plan to look back over 24 hours. AC and window marks only show for now. It returns to now after two minutes |
 | `outside_humidity` | | Outside humidity for the humidity view |
 | `min`, `max` | `18`, `34` | Temperature colour scale |
 | `humidity_min`, `humidity_max` | `20`, `70` | Humidity colour scale |
 | `scale` | `fixed` | `auto` moves both scales with the house: from `scale_margin` below the coldest room to `scale_margin` above the hottest, in whole degrees. The same temperature can then change colour during the day |
 | `scale_margin` | `5` | Margin at each end when `scale` is `auto`, in degrees or % |
-| `show_trend` | `true` | ↑ or ↓ when a reading has moved `trend_threshold` (0.3) over `trend_minutes` (30) |
-| `stale_minutes` | `120` | Fade a reading that hasn't updated for this long, and show its age |
+| `show_trend` | `true` | ↑ or ↓ when a reading has moved `trend_threshold` (0.3°) or `humidity_trend_threshold` (2%) over `trend_minutes` (30) |
+| `stale_minutes` | `120` | Fade a reading that hasn't changed for this long, and show its age. A very steady sensor can fade too; `0` turns it off |
+| `mark_hottest` | `true` | Outline the hottest (or most humid) area. The "Hottest" line at the top stays either way |
+| `strength` | `55` | How strong the colours are, in % |
 | `show_ac` | `true` | AC markers |
 | `tap` | `auto` | Tap opens the sensor's history, or the AC's controls when the reading comes from the AC itself or the room has no sensor. Hold opens the other one. `sensor` or `climate` always opens that one first |
 
-### Fan speeds with Auto variants
+## Fan speeds with Auto variants
 
 Some units (Daikin ducted, for example) offer `Low/Auto`, `Mid/Auto` and `High/Auto` as well as `Low`, `Mid`, `High` and `Auto`. Thermostrip shows these as one row, `Auto · Low · Med · High`, like a unit without them:
 
@@ -250,3 +252,11 @@ Some units (Daikin ducted, for example) offer `Low/Auto`, `Mid/Auto` and `High/A
 - **Hold a speed** for the fixed speed (`High`).
 
 `speed_default: fixed` swaps tap and hold. `pair_auto: false` shows every mode as its own button.
+
+## Development
+
+`thermostrip.js` is the whole card, with no build step. `npm install` once, then `npm test` runs the tests in `test/`.
+
+## Licence
+
+MIT
