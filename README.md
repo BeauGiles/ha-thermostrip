@@ -226,6 +226,7 @@ More floor plan options:
 | `bars_group` | `false` | Groups the bars or list by floor, under the floor's name |
 | `bars_outside` | `true` | `false` leaves outside out of the bars or list |
 | floor or room `bars` | `true` | `false` leaves that floor or room out of the bars or list, but keeps it on the plan |
+| `show_updated` | `never` | In the list, when each room last updated, under its name: `always`, or `offline` for only the rooms that are offline or have an old reading. "Updated" is when the reading last changed |
 | `text_size` | `medium` | Room names and readings: `medium`, `large` or `extra_large`. Bigger text shrinks to fit small rooms, and long names wrap |
 | room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
 | room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |

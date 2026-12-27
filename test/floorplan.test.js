@@ -185,21 +185,21 @@ const cells = (row) => ["n", "does", "also", "cur"].map((c) => row.querySelector
 test("list: both readings, AC and windows, hottest first, outside last, and no 24-hour history", async () => {
   const t = make({ view: "list", outside_humidity: "sensor.oh", show_trend: false }, { "binary_sensor.w": { state: "on", attributes: {} }, "sensor.oh": sensor(61.4) });
   await settle();
-  assert.deepEqual(listed(t).map(cells), ["Living|Open · Cool|50%|23.2°", "Bed|||21°", "Kitchen|||20°", "Outside||61%|15°"]);
+  assert.deepEqual(listed(t).map(cells), ["Living|Open · Cool|50%|23.2°", "Bed|||21.0°", "Kitchen|||20.0°", "Outside||61%|15.0°"]);
   assert(has(listed(t)[0].querySelector(".does span"), "warn"));
   assert(t.all(".pbox")[0].hidden);
   assert.equal(t.all(".seg, .ax, .bh").length, 0);
   assert.equal(t.house.asked.length, 0);
   assert.match(listed(t)[0].getAttribute("aria-label"), /^Living: 23.2°, humidity 50%, open while the AC is on, AC: Cool$/);
   t.house.set({ "sensor.c": sensor(26) });
-  assert.equal(cells(listed(t)[0]), "Bed|||26°");
+  assert.equal(cells(listed(t)[0]), "Bed|||26.0°");
 });
 
 test("list: old or missing readings go last, and a room with only humidity still shows", () => {
   const ls = levels();
   ls[1].rooms.push({ name: "Bath", humidity: "sensor.bh" });
   const t = make({ view: "list", outside: undefined, levels: ls }, { "sensor.a": sensor(30, 3), "sensor.b": sensor("unavailable"), "sensor.bh": sensor(70) });
-  assert.deepEqual(listed(t).map(cells), ["Bed|||21°", "Living|Cool|50%|30°", "Kitchen|||–", "Bath||70%|–"]);
+  assert.deepEqual(listed(t).map(cells), ["Bed|||21.0°", "Living|Cool|50%|30.0°", "Kitchen|||Offline", "Bath||70%|–"]);
   assert.deepEqual(listed(t).map((r) => has(r, "stale")), [false, true, true, true]);
 });
 
@@ -236,4 +236,32 @@ test("the editor offers the list, and words its settings for it", () => {
   assert.match(schema("plan_list"), /show_timeline.*Order of the list/);
   assert(ed.shadowRoot.querySelectorAll(".plan").length > 0);
   assert.match(schema("both"), /Order of the bars/);
+});
+
+test("list: arrows sit apart from the numbers, which always have one decimal", async () => {
+  const t = make({ view: "list", answer: async (q) => (q.type.startsWith("history") ? { "sensor.a": [{ s: "22.5" }] } : {}) });
+  await settle();
+  const cur = listed(t).map((r) => r.querySelector(".cur"));
+  assert.deepEqual(cur.map((c) => [c.firstChild.textContent, c.querySelector(".tr").textContent]), [["23.2°", "↑"], ["21.0°", ""], ["20.0°", ""], ["15.0°", ""]]);
+});
+
+test("list: offline and missing sensors say so", () => {
+  const t = make({ view: "list", outside: undefined }, { "sensor.a": sensor("unavailable"), "sensor.b": sensor("unknown"), "sensor.c": undefined });
+  const says = Object.fromEntries(listed(t).map((r) => [r.querySelector(".n").textContent, r.querySelector(".cur").textContent]));
+  assert.deepEqual(says, { Living: "Offline", Kitchen: "–", Bed: "Not found" });
+});
+
+test("list: last updated is off, for offline or old rooms only, or always", async () => {
+  const gone = sensor("unavailable", 1), asks = [];
+  const answer = async (q) => { asks.push(q); return q.type.startsWith("recorder") ? { "sensor.a": [{ start: NOW - 50 * 36e5, mean: 22 }, { start: NOW - 49 * 36e5, mean: 22 }] } : {}; };
+  const t = make({ view: "list", show_trend: false, answer }, { "sensor.a": gone, "sensor.b": sensor(20, 0.2), "sensor.c": sensor(21, 5) });
+  const up = () => Object.fromEntries(listed(t).map((r) => [r.querySelector(".n").textContent, r.querySelector(".up").textContent]));
+  await settle();
+  assert.equal(asks.length, 0);
+  assert.deepEqual(Object.values(up()), ["", "", "", ""]);
+  const show = async (show_updated) => { t.plan.setConfig({ view: "list", outside: "sensor.o", levels: levels(), show_trend: false, show_updated }); t.plan.hass = t.house.hass(); await settle(); return up(); };
+  // Offline since a restart an hour ago, but its readings stopped two days ago.
+  assert.deepEqual(await show("offline"), { Living: "Last seen 2d ago", Bed: "Updated 5h ago", Kitchen: "", Outside: "" });
+  assert.deepEqual(await show("always"), { Living: "Last seen 2d ago", Bed: "Updated 5h ago", Kitchen: "Updated 12m ago", Outside: "Updated now" });
+  assert.equal(asks.length, 1);
 });

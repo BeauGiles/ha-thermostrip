@@ -9,7 +9,7 @@
 //   custom:thermostrip-swing   swing (vane) positions
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.14.0";
+const VERSION = "1.15.0";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1492,6 +1492,7 @@ class ThermostripFloorplan extends HTMLElement {
     if (!sameFor(old, h, this._ids || [])) this._render();
     this._history();
     this._dayRange();
+    this._lastSeen();
   }
   connectedCallback() { this._tick = setInterval(() => this._render(), 60000); }
   disconnectedCallback() { clearInterval(this._tick); clearTimeout(this._back); if (this._at) this._goTo(0); }
@@ -1581,6 +1582,34 @@ class ThermostripFloorplan extends HTMLElement {
       this._render();
     } catch (e) { /* history unavailable: dots only */ }
   }
+  // When sensors that are offline last had a reading. A restart gives them a new time in Home Assistant,
+  // so this comes from the saved hourly averages, which stop when a sensor does.
+  async _lastSeen() {
+    const c = this._config, h = this._hass;
+    if (!c || !h?.callWS || !hasList(c.view) || c.show_updated === "never") return;
+    const ids = this._sensors(this._mode === "hum").filter((id) => h.states[id] && !Number.isFinite(num(h.states[id].state)));
+    const key = ids.join();
+    if (!ids.length || (key === this._seenKey && Date.now() - this._seenAt < 3600000)) return;
+    this._seenKey = key;
+    this._seenAt = Date.now();
+    const stats = await this._stats(ids, Date.now() - 30 * 86400000, "hour", ["mean"]);
+    const seen = { ...this._seen };
+    for (const id of ids) {
+      const last = stats[id]?.[stats[id].length - 1];
+      if (last) seen[id] = new Date(last.start).getTime() + 3600000;
+    }
+    this._seen = seen;
+    this._render();
+  }
+  // The last reading of an offline room, from whichever of its sensors was there last.
+  _seenTime(src) {
+    const times = [].concat(src || []).map((id) => {
+      const saved = this._seen?.[id], went = new Date(this._hass.states[id]?.last_updated).getTime();
+      // It went offline in the hour after its last average: that time is the exact one.
+      return saved && went >= saved && went - saved < 3600000 ? went : saved;
+    }).filter(Boolean);
+    return times.length ? Math.max(...times) : null;
+  }
   // Timeline: minutes is 0 for now, or negative for that long ago.
   _goTo(minutes) {
     // The heading gets shorter in the past; holding its height keeps the slider still.
@@ -1655,7 +1684,7 @@ class ThermostripFloorplan extends HTMLElement {
   }
   _barRows() {
     const c = this._config;
-    const row = (name, attrs, cls = "") => hasList(c.view) ? `<div class="rb li${cls}" ${attrs} role="button" tabindex="0"><span class="sw"></span><span class="rn"><span class="n">${esc(name)}</span></span>
+    const row = (name, attrs, cls = "") => hasList(c.view) ? `<div class="rb li${cls}" ${attrs} role="button" tabindex="0"><span class="sw"></span><span class="rn"><span class="n">${esc(name)}</span><span class="up"></span></span>
       <span class="does"></span><span class="also"></span><span class="cur"></span></div>` : `<div class="rb${cls}" ${attrs} role="button" tabindex="0"><span class="rn"><span class="n">${esc(name)}</span><span class="rac"></span></span>
       <span class="l24"><span></span></span><span class="t"><span class="rng"></span><span class="dot"></span></span><span class="h24"><span></span></span><span class="cur"></span></div>`;
     return c.levels.map((l, li) => (l.bars === false ? "" : (c.bars_group && l.name ? `<div class="bg" data-g="${li}">${esc(l.name)}</div>` : "")
@@ -1676,7 +1705,7 @@ class ThermostripFloorplan extends HTMLElement {
       // The list shows temperature and humidity together, so a room with either one belongs in it.
       const other = !hasList(c.view) ? null : out ? (hum ? c.outside : c.outside_humidity) : hum ? r.entity : r.humidity;
       el.hidden = !src && !other;
-      if (src || other) rows.push({ el, r, out, other, id, v, live, stale, day, a, b, level: out ? Infinity : Number(el.dataset.l), room: Number(el.dataset.r) });
+      if (src || other) rows.push({ el, r, out, src, other, id, v, st, live, stale, day, a, b, level: out ? Infinity : Number(el.dataset.l), room: Number(el.dataset.r) });
     }
     // The plan's colour scale, stretched when a reading falls outside it.
     const x0 = Math.min(lo, ...rows.map((x) => Math.floor(x.a))), x1 = Math.max(hi, ...rows.map((x) => Math.ceil(x.b)));
@@ -1723,16 +1752,28 @@ class ThermostripFloorplan extends HTMLElement {
     if (hasBars(c.view)) this.shadowRoot.querySelector(".ax .t").innerHTML = [x0, (x0 + x1) / 2, x1].map((v) => `<span>${deg(v, unit)}</span>`).join("");
   }
   // One row of the list: a colour dot, what the room's AC and windows are doing, and both readings.
-  _listRow({ el, r, out, other, id, v, live }, hum, unit, colour) {
-    const o = this._read(other), also = Number.isFinite(o.v) ? (hum ? deg(o.v, "°") : `${Math.round(o.v)}%`) : "";
+  _listRow({ el, r, out, src, other, id, v, st, live, stale }, hum, unit, colour) {
+    // Always one decimal for temperatures and none for humidity, so the numbers line up down the list.
+    const f = (n, h) => (h ? `${Math.round(n)}%` : `${n.toFixed(1)}°`);
+    const o = this._read(other), also = Number.isFinite(o.v) ? f(o.v, !hum) : "";
+    // No reading now: every sensor it has is missing, or none can be reached.
+    const states = this._at ? [] : [].concat(src || []).map((id) => this._hass.states[id]?.state);
+    const why = live || !states.length ? "" : states.every((s) => s === undefined) ? "Not found" : states.some((s) => s === "unavailable") ? "Offline" : "";
+    const show = this._config.show_updated, at = live ? new Date(st.last_updated).getTime() : why ? this._seenTime(src) : null;
+    const updated = at && !this._at && (show === "always" || (show === "offline" && (!live || stale)))
+      ? `${live ? "Updated" : "Last seen"} ${Date.now() - at < 60000 ? "now" : ago(Date.now() - at)}` : "";
+    el.classList.toggle("gone", !!why);
+    el.querySelector(".up").textContent = updated;
     const running = out ? null : this._ac(r), open = !out && this._open(r).length > 0;
     const ac = this._config.show_ac === false ? "" : AC_WORD[running] || "";
     el.querySelector(".sw").style.background = colour;
     const does = el.querySelector(".does");
     does.innerHTML = [open && `<span class="${running ? "warn" : ""}">Open</span>`, ac && `<span style="color:${MODE_COLOR[running] || ""}">${ac}</span>`].filter(Boolean).join(" · ");
     el.querySelector(".also").textContent = also;
-    el.querySelector(".cur").textContent = live ? deg(v, unit) + this._arrow(id, v, hum) : "–";
-    el.setAttribute("aria-label", [`${r.name || "Area"}: ${live ? deg(v, unit) : "no reading"}`, also && `${hum ? "temperature" : "humidity"} ${also}`,
+    // The arrow has its own space, kept even when there is none, so it never pushes a number out of line.
+    el.querySelector(".cur").innerHTML = (live ? f(v, hum) : why || "–")
+      + (this._config.show_trend === false ? "" : `<span class="tr">${live ? this._arrow(id, v, hum).trim() : ""}</span>`);
+    el.setAttribute("aria-label", [`${r.name || "Area"}: ${live ? f(v, hum) : why.toLowerCase() || "no reading"}`, updated.toLowerCase(), also && `${hum ? "temperature" : "humidity"} ${also}`,
       open && (running ? "open while the AC is on" : "open"), ac && `AC: ${ac}`].filter(Boolean).join(", "));
   }
   _arrow(id, v, hum) {
@@ -1853,12 +1894,17 @@ class ThermostripFloorplan extends HTMLElement {
         .l24 { text-align: right; }
         .cur { font-weight: 600; text-align: right; white-space: nowrap; }
         .rb.stale .t, .rb.stale .cur { opacity: 0.4; }
-        .rb.li { grid-template: auto / 0.7em minmax(0, 1fr) auto 2.6em 3.9em; gap: 10px; padding: 0.5em 2px; line-height: 1.4; }
+        .rb.li { grid-template: auto / 0.7em minmax(0, 1fr) auto 2.6em auto; gap: 10px; padding: 0.5em 2px; line-height: 1.4; }
         .li .rn, .li .cur { grid-area: auto; }
         .sw { width: 0.7em; height: 0.7em; border-radius: 50%; background: var(--divider-color, rgba(128,128,128,0.4)); transition: background 0.6s; }
         .does, .also { font-size: 0.85em; color: var(--secondary-text-color); text-align: right; white-space: nowrap; }
         .does .warn { color: var(--warning-color, #e8b10c); }
-        .li .cur { font-variant-numeric: tabular-nums; }
+        .li .cur { min-width: 3.9em; font-variant-numeric: tabular-nums; }
+        .li .rn { display: block; }
+        .li .n, .up { display: block; }
+        .up { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8em; line-height: 1.25; color: var(--secondary-text-color); }
+        .tr { display: inline-block; width: 0.95em; text-align: right; }
+        .li.gone .n, .li.gone .cur { color: var(--secondary-text-color); opacity: 1; font-weight: 400; }
         @media (hover: hover) { .li:hover { background: rgba(var(--rgb-primary-text-color, 128,128,128), 0.05); } }
         .bg { font-size: 13px; font-weight: 600; color: var(--secondary-text-color); padding: 0 2px; margin: 10px 0 2px; }
         .rb.outside { margin-top: 4px; border-top: 1px solid var(--divider-color, rgba(128,128,128,0.25)); border-radius: 0; }
@@ -1882,7 +1928,7 @@ class ThermostripFloorplan extends HTMLElement {
           ${hasBars(c.view) ? `<div class="ax"><div class="t"></div></div>` : ""}</div>`}</div></div></ha-card>`;
       if (!hasPlan(c.view)) this.shadowRoot.querySelector(".pbox").hidden = true;
       this.style.setProperty("--bt", { large: "16px", extra_large: "19px" }[c.text_size] || "14px");
-      this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); this._dayRange(); if (this._at) this._loadPast(); }));
+      this.shadowRoot.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => { this._mode = b.dataset.m; this._render(); this._dayRange(); this._lastSeen(); if (this._at) this._loadPast(); }));
       const time = this.shadowRoot.querySelector(".time input");
       this._at = null;
       if (time) {
@@ -1981,7 +2027,7 @@ class ThermostripFloorplan extends HTMLElement {
   }
 }
 // ---------------------------------------------------------------- floor plan editor
-const PLAN_DEFAULTS = { view: "plan", bars_sort: "hottest", bars_group: false, bars_outside: true, text_size: "medium", scale: "fixed", scale_margin: 5, min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120,
+const PLAN_DEFAULTS = { view: "plan", bars_sort: "hottest", bars_group: false, bars_outside: true, text_size: "medium", scale: "fixed", scale_margin: 5, min: 18, max: 34, humidity_min: 20, humidity_max: 70, stale_minutes: 120, show_updated: "never",
   trend_minutes: 30, trend_threshold: 0.3, humidity_trend_threshold: 2, show_timeline: false, show_trend: true, show_ac: true, tap: "auto", strength: 55, mark_hottest: true };
 const PLAN_LABELS = {
   title: "Title", view: "Show", text_size: "Text size", scale: "Colour scale", scale_margin: "Margin past the coldest and hottest areas", min: "Scale starts at", max: "Scale ends at",
@@ -1990,7 +2036,7 @@ const PLAN_LABELS = {
   show_ac: "Show where the AC is running", show_trend: "Show rising and falling arrows",
   trend_minutes: "Arrow compares with this long ago", trend_threshold: "Smallest temperature change for an arrow", humidity_trend_threshold: "Smallest humidity change for an arrow",
   show_timeline: "Timeline under the plan, to look back over 24 hours", windows: "Windows and doors (marked while open)",
-  stale_minutes: "Fade a reading that hasn't changed for this long (0 never)", tap: "Tapping an area opens",
+  show_updated: "Show when each area last updated", stale_minutes: "Fade a reading that hasn't changed for this long (0 never)", tap: "Tapping an area opens",
   name: "Name", entity: "Temperature (the first one with a reading is used)", humidity: "Humidity",
   mark_hottest: "Outline the hottest or most humid area", hottest: "Can count as the hottest area", x: "Left", y: "Top", w: "Width", h: "Height",
 };
@@ -2044,6 +2090,8 @@ const planSchema = (rows, auto, timeline) => [
       { value: "manual", label: "My order (set in the area list)" }] } } },
     { name: "bars_group", hint: `Group the ${rows} by floor, with headings`, selector: { boolean: {} } },
     { name: "bars_outside", hint: `Include outside in the ${rows}`, selector: { boolean: {} } },
+    ...(rows === "list" ? [{ name: "show_updated", selector: { select: { mode: "dropdown", options: [
+      { value: "never", label: "Never" }, { value: "offline", label: "Only if offline or old" }, { value: "always", label: "Always" }] } } }] : []),
   ])] : []),
 ];
 const roomSchema = (acs, rows) => [
