@@ -52,10 +52,12 @@ test("an open window is marked, and warned about only while the AC runs", () => 
   assert(win().hasAttribute("hidden"));
   t.house.set({ "binary_sensor.w": { state: "on", attributes: {} } });
   assert(!win().hasAttribute("hidden") && has(win(), "waste"));
-  assert.match(t.text(".sum"), /Open with the AC on: Living/);
+  assert.equal(t.text(".warning"), "Open with the AC on: Living");
+  assert(!t.all(".warning")[0].hidden);
+  assert.doesNotMatch(t.text(".sum"), /Open/);
   t.house.set({ "climate.x": climate("off", { hvac_action: "off" }) });
   assert(!win().hasAttribute("hidden") && !has(win(), "waste"));
-  assert.doesNotMatch(t.text(".sum"), /Open/);
+  assert(t.all(".warning")[0].hidden);
   t.house.set({ "binary_sensor.w": { state: "unavailable", attributes: {} } });
   assert(win().hasAttribute("hidden"));
 });
@@ -175,4 +177,63 @@ test("the editor offers and saves the new settings", () => {
   room.dispatchEvent(new t.w.CustomEvent("value-changed", { detail: { value: { ...room.data, windows: ["binary_sensor.w", "binary_sensor.v"] } } }));
   assert.deepEqual([...saved.levels[0].rooms[0].windows], ["binary_sensor.w", "binary_sensor.v"]);
   assert.equal(saved.levels[0].rooms[0].climate[0], "climate.x");
+});
+
+const listed = (t) => t.all(".li").filter((r) => !r.hidden).sort((a, b) => a.style.order - b.style.order);
+const cells = (row) => ["n", "does", "also", "cur"].map((c) => row.querySelector(`.${c}`).textContent).join("|");
+
+test("list: both readings, AC and windows, hottest first, outside last, and no 24-hour history", async () => {
+  const t = make({ view: "list", outside_humidity: "sensor.oh", show_trend: false }, { "binary_sensor.w": { state: "on", attributes: {} }, "sensor.oh": sensor(61.4) });
+  await settle();
+  assert.deepEqual(listed(t).map(cells), ["Living|Open · Cool|50%|23.2°", "Bed|||21°", "Kitchen|||20°", "Outside||61%|15°"]);
+  assert(has(listed(t)[0].querySelector(".does span"), "warn"));
+  assert(t.all(".pbox")[0].hidden);
+  assert.equal(t.all(".seg, .ax, .bh").length, 0);
+  assert.equal(t.house.asked.length, 0);
+  assert.match(listed(t)[0].getAttribute("aria-label"), /^Living: 23.2°, humidity 50%, open while the AC is on, AC: Cool$/);
+  t.house.set({ "sensor.c": sensor(26) });
+  assert.equal(cells(listed(t)[0]), "Bed|||26°");
+});
+
+test("list: old or missing readings go last, and a room with only humidity still shows", () => {
+  const ls = levels();
+  ls[1].rooms.push({ name: "Bath", humidity: "sensor.bh" });
+  const t = make({ view: "list", outside: undefined, levels: ls }, { "sensor.a": sensor(30, 3), "sensor.b": sensor("unavailable"), "sensor.bh": sensor(70) });
+  assert.deepEqual(listed(t).map(cells), ["Bed|||21°", "Living|Cool|50%|30°", "Kitchen|||–", "Bath||70%|–"]);
+  assert.deepEqual(listed(t).map((r) => has(r, "stale")), [false, true, true, true]);
+});
+
+test("list: order, floor headings and leaving areas out work as they do for the bars", () => {
+  const ls = levels();
+  ls[0].rooms[2].bars = false;
+  const t = make({ view: "list", levels: ls, bars_sort: "coolest", bars_outside: false });
+  assert.deepEqual(listed(t).map((r) => cells(r).split("|")[0]), ["Bed", "Living"]);
+  t.plan.setConfig({ view: "list", levels: levels(), bars_group: true, bars_sort: "manual" });
+  assert.deepEqual(t.all(".bg").map((g) => g.textContent), ["Down", "Up"]);
+  assert.deepEqual(listed(t).map((r) => cells(r).split("|")[0]), ["Living", "Kitchen", "Bed"]);
+});
+
+test("list beside the plan follows its Temperature or Humidity switch, and rows open their sensor", () => {
+  const t = make({ view: "plan_list" });
+  assert(!t.all(".pbox")[0].hidden && has(t.all(".main")[0], "both"));
+  t.all(".seg button")[1].click();
+  assert.equal(cells(listed(t)[0]), "Living|Cool|23.2°|50%");
+  let opened;
+  t.plan.addEventListener("hass-more-info", (e) => { opened = e.detail.entityId; });
+  listed(t)[0].click();
+  assert.equal(opened, "sensor.h");
+});
+
+test("the editor offers the list, and words its settings for it", () => {
+  const t = make(), ed = t.w.document.createElement("thermostrip-floorplan-editor");
+  t.w.document.body.append(ed);
+  const schema = (view) => { ed.setConfig({ type: "custom:thermostrip-floorplan", view, levels: levels() }); ed.hass = t.house.hass(); return JSON.stringify(ed.shadowRoot.querySelector("ha-form").schema); };
+  assert.match(schema("plan"), /"plan_list".*"list"/);
+  assert.doesNotMatch(schema("plan"), /bars_sort/);
+  assert.match(schema("list"), /Order of the list/);
+  assert.doesNotMatch(schema("list"), /show_timeline/);
+  assert.equal(ed.shadowRoot.querySelectorAll(".plan").length, 0);
+  assert.match(schema("plan_list"), /show_timeline.*Order of the list/);
+  assert(ed.shadowRoot.querySelectorAll(".plan").length > 0);
+  assert.match(schema("both"), /Order of the bars/);
 });

@@ -221,11 +221,11 @@ More floor plan options:
 
 | Option | Default | What it does |
 |---|---|---|
-| `view` | `plan` | `both` adds a bar for each room: its low and high over the last 24 hours, with a marker for now. `bars` shows only the bars, and rooms then need no `rect` |
-| `bars_sort` | `hottest` | Order of the bars: `hottest`, `coolest`, or `manual` for the order the rooms are listed in. Outside is always last |
-| `bars_group` | `false` | Groups the bars by floor, under the floor's name |
-| `bars_outside` | `true` | `false` leaves outside out of the bars |
-| floor or room `bars` | `true` | `false` leaves that floor or room out of the bars, but keeps it on the plan |
+| `view` | `plan` | `both` adds a bar for each room: its low and high over the last 24 hours, with a marker for now. `list` shows the rooms as a plain list, with a colour dot, humidity beside the temperature, and what the AC and windows are doing. `plan_list` puts that list with the plan. With `bars` or `list`, rooms need no `rect` |
+| `bars_sort` | `hottest` | Order of the bars or list: `hottest`, `coolest`, or `manual` for the order the rooms are listed in. Outside is always last |
+| `bars_group` | `false` | Groups the bars or list by floor, under the floor's name |
+| `bars_outside` | `true` | `false` leaves outside out of the bars or list |
+| floor or room `bars` | `true` | `false` leaves that floor or room out of the bars or list, but keeps it on the plan |
 | `text_size` | `medium` | Room names and readings: `medium`, `large` or `extra_large`. Bigger text shrinks to fit small rooms, and long names wrap |
 | room `humidity` | | Humidity sensor; adds a Temperature / Humidity switch |
 | room `climate` | | AC serving the room: an entity, or `{entity, zone}` to count it only while that zone switch is on. Shows a mode-coloured marker while it runs |
