@@ -9,7 +9,7 @@
 //   custom:thermostrip-swing   swing (vane) positions
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.13.0";
+const VERSION = "1.13.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -1157,9 +1157,9 @@ class Status extends FeatureBase {
     }
     if (head) parts.push(head);
     const fan = s.attributes.fan_mode;
-    if (c.show_fan !== false && !off && fan) parts.push(`${(FAN_META[String(fan).toLowerCase()] || [0, fan])[1]} fan`);
+    if (c.show_fan !== false && !off && fan) parts.push(`${(FAN_META[String(fan).toLowerCase()] || [0, fan])[1].replace(/ A$/, " Auto")} fan`);
     if (sent) {
-      const what = kind === "fan" || kind === "swing" ? `${sent.label} ${kind}` : sent.label;
+      const what = kind === "fan" ? `${sent.label.replace(/ A$/, " Auto")} fan` : kind === "swing" ? `${sent.label} swing` : sent.label;
       parts.length = 0;
       parts.push(sent.failed === "error" ? `Couldn't set ${what}` : sent.failed ? `No response yet to ${what}`
         : kind !== "mode" ? `Setting ${what}…` : sent.value === "off" ? "Turning off…" : `Switching to ${what}…`);

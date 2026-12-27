@@ -22,7 +22,7 @@ test("a mode waits until the unit confirms it", async () => {
   assert.equal(t.line(), "Switching to Heat…");
   await t.go(400);
   assert(has(t.btn("modes", "heat"), "on") && !has(t.btn("modes", "heat"), "wait"));
-  assert.equal(t.line(), "Heating to 23° · Med A fan");
+  assert.equal(t.line(), "Heating to 23° · Med Auto fan");
 });
 
 test("a second card for the same unit agrees", () => {
@@ -65,6 +65,7 @@ test("the status line shows straight away when turning on", async () => {
 test("a fan speed uses its Auto version, and a double tap on a zone sends once", async () => {
   const t = make();
   t.btn("fan", "High").click();
+  assert.equal(t.line(), "Setting High Auto fan…");
   t.btn("zones", "switch.d").click();
   t.btn("zones", "switch.d").click();
   await t.go(0);
@@ -123,7 +124,7 @@ test("the card recovers when its entity comes back", () => {
 
 test("wording when resting and when unavailable", () => {
   const t = make({ status: { show: true, show_when: "always" } }, climate("cool", { hvac_action: "idle" }));
-  assert.equal(t.line(), "Idle · set to 23° · Med A fan");
+  assert.equal(t.line(), "Idle · set to 23° · Med Auto fan");
   t.house.set({ "climate.x": climate("unavailable", { hvac_action: undefined }) });
   assert.equal(t.line(), "Unavailable");
 });
