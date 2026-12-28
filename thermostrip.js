@@ -9,7 +9,7 @@
 //   custom:thermostrip-swing   swing (vane) positions
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.15.2";
+const VERSION = "1.15.3";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -2063,7 +2063,7 @@ const PLAN_LABELS = {
 };
 const box = (extra) => ({ number: { mode: "box", step: 1, ...extra } });
 const sensorPick = (device_class, multiple) => ({ entity: { multiple, filter: [{ domain: "sensor", device_class }] } });
-const section = (title, schema) => ({ type: "expandable", name: "", flatten: true, title, schema });
+const section = (title, icon, schema) => ({ type: "expandable", name: "", flatten: true, title, icon, schema });
 // rows is what the areas are shown as besides the plan: "bars", "list" or nothing.
 const planSchema = (rows, auto, timeline) => [
   { type: "grid", name: "", schema: [
@@ -2073,7 +2073,7 @@ const planSchema = (rows, auto, timeline) => [
       { value: "plan_list", label: "Floor plan with a list" }, { value: "list", label: "List only" }] } } },
   ] },
   ...(timeline ? [{ name: "show_timeline", selector: { boolean: {} } }] : []),
-  section("Text and colours", [
+  section("Text and colours", "mdi:palette-outline", [
     { name: "text_size", selector: { select: { mode: "dropdown", options: [
       { value: "medium", label: "Standard" }, { value: "large", label: "Large" }, { value: "extra_large", label: "Extra large" }] } } },
     { name: "scale", selector: { select: { mode: "dropdown", options: [
@@ -2088,11 +2088,11 @@ const planSchema = (rows, auto, timeline) => [
     { name: "strength", selector: { number: { mode: "slider", min: 10, max: 100, step: 5, unit_of_measurement: "%" } } },
     { name: "mark_hottest", selector: { boolean: {} } },
   ]),
-  section("Outside sensors", [
+  section("Outside sensors", "mdi:weather-partly-cloudy", [
     { name: "outside", selector: sensorPick("temperature", false) },
     { name: "outside_humidity", selector: sensorPick("humidity", false) },
   ]),
-  section("Arrows, AC and tapping", [
+  section("Arrows, AC and tapping", "mdi:trending-up", [
     { name: "show_ac", selector: { boolean: {} } },
     { name: "show_trend", selector: { boolean: {} } },
     { type: "grid", name: "", schema: [
@@ -2105,7 +2105,7 @@ const planSchema = (rows, auto, timeline) => [
       { value: "auto", label: "Where its reading comes from (sensor or AC)" },
       { value: "sensor", label: "Always its sensor" }, { value: "climate", label: "Always its AC" }] } } },
   ]),
-  ...(rows ? [section(rows === "list" ? "List" : "24-hour bars", [
+  ...(rows ? [section(...(rows === "list" ? ["List", "mdi:format-list-bulleted"] : ["24-hour bars", "mdi:chart-gantt"]), [
     { name: "bars_sort", hint: `Order of the ${rows}`, selector: { select: { mode: "dropdown", options: [
       { value: "hottest", label: "Hottest or most humid first" }, { value: "coolest", label: "Coolest or driest first" },
       { value: "manual", label: "My order (set in the area list)" }] } } },
@@ -2121,11 +2121,11 @@ const roomSchema = (acs, rows) => [
   { name: "humidity", selector: sensorPick("humidity", true) },
   { name: "windows", selector: { entity: { multiple: true, filter: [{ domain: "binary_sensor", device_class: ["window", "door", "garage_door", "opening"] }] } } },
   // One row per AC, and an empty one for adding another.
-  section(acs > 1 ? `AC (${acs})` : "AC", Array.from({ length: acs + 1 }, (_, i) => ({ type: "grid", name: "", schema: [
+  section(acs > 1 ? `AC (${acs})` : "AC", "mdi:air-conditioner", Array.from({ length: acs + 1 }, (_, i) => ({ type: "grid", name: "", schema: [
     { name: `ac_${i}`, hint: i ? "Another AC" : "AC", selector: { entity: { filter: [{ domain: "climate" }] } } },
     { name: `zone_${i}`, hint: "Only while this zone is on", selector: { entity: { filter: [{ domain: ["switch", "input_boolean", "binary_sensor"] }] } } },
   ] }))),
-  section("Exact position and size", [{ type: "grid", name: "", schema: [
+  section("Exact position and size", "mdi:move-resize", [{ type: "grid", name: "", schema: [
     { name: "x", selector: box() }, { name: "y", selector: box() },
     { name: "w", selector: box({ min: 1 }) }, { name: "h", selector: box({ min: 1 }) },
   ] }]),

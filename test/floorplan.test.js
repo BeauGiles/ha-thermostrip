@@ -236,6 +236,13 @@ test("the editor offers the list, and words its settings for it", () => {
   assert.match(schema("plan_list"), /show_timeline.*Order of the list/);
   assert(ed.shadowRoot.querySelectorAll(".plan").length > 0);
   assert.match(schema("both"), /Order of the bars/);
+  const area = ed.shadowRoot.querySelector("details");
+  area.open = true;
+  area.dispatchEvent(new t.w.Event("toggle"));
+  for (const f of [ed.shadowRoot.querySelector("ha-form"), area.querySelector("ha-form")]) {
+    const sections = f.schema.filter((x) => x.type === "expandable");
+    assert(sections.length && sections.every((x) => /^mdi:/.test(x.icon) && Array.isArray(x.schema)));
+  }
 });
 
 test("list: arrows sit apart from the numbers, which always have one decimal", async () => {
