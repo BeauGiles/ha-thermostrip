@@ -9,7 +9,7 @@
 //   custom:thermostrip-swing   swing (vane) positions
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.15.1";
+const VERSION = "1.15.2";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -675,7 +675,7 @@ class ButtonRowFeature extends FeatureBase {
   // A name from the editor's "Rename labels" wins over the built-in one.
   _text(o) { return (this._config.labels || {})[o] || this._meta(o)[1]; }
   static renameField(modes, meta) {
-    return { type: "expandable", name: "labels", title: "Rename labels", schema: modes.map((m) =>
+    return { type: "expandable", name: "labels", title: "Rename labels", icon: "mdi:rename-outline", schema: modes.map((m) =>
       ({ name: m, hint: `${meta(m)} (default)`, selector: { text: {} } })) };
   }
   _render() {
@@ -962,9 +962,9 @@ class Zones extends FeatureBase {
       SIZE_FIELD,
       { name: "show_labels", selector: { boolean: {} } },
       { name: "animate", selector: { boolean: {} } },
-      { type: "expandable", name: "labels", title: "Rename labels", schema: ids.map((id) =>
+      { type: "expandable", name: "labels", title: "Rename labels", icon: "mdi:rename-outline", schema: ids.map((id) =>
         ({ name: id, hint: `${id} (default: its name)`, selector: { text: {} } })) },
-      { type: "expandable", name: "icons", title: "Icons", schema: ids.map((id) =>
+      { type: "expandable", name: "icons", title: "Icons", icon: "mdi:shape-outline", schema: ids.map((id) =>
         ({ name: id, hint: id, selector: { icon: {} } })) },
     ];
   }
@@ -1243,14 +1243,14 @@ class Editor extends HTMLElement {
 // One card with every part, set up in one editor. Each part is the matching tile feature,
 // so the look is the same; the card adds collapse-when-off and the mode colour edge.
 const PARTS = [
-  ["header", "thermostrip-header", () => Header, "Title row"],
-  ["status", "thermostrip-status", () => Status, "Status line"],
-  ["slider", "thermostrip-slider", () => Slider, "Slider"],
-  ["modes", "thermostrip-modes", () => Modes, "Modes"],
-  ["fan", "thermostrip-fan", () => FanSpeeds, "Fan speeds"],
-  ["preset", "thermostrip-preset", () => Presets, "Presets"],
-  ["swing", "thermostrip-swing", () => Swing, "Swing"],
-  ["zones", "thermostrip-zones", () => Zones, "Zones"],
+  ["header", "thermostrip-header", () => Header, "Title row", "mdi:format-title"],
+  ["status", "thermostrip-status", () => Status, "Status line", "mdi:information-outline"],
+  ["slider", "thermostrip-slider", () => Slider, "Slider", "mdi:thermometer"],
+  ["modes", "thermostrip-modes", () => Modes, "Modes", "mdi:sun-snowflake-variant"],
+  ["fan", "thermostrip-fan", () => FanSpeeds, "Fan speeds", "mdi:fan"],
+  ["preset", "thermostrip-preset", () => Presets, "Presets", "mdi:tune-variant"],
+  ["swing", "thermostrip-swing", () => Swing, "Swing", "mdi:arrow-oscillating"],
+  ["zones", "thermostrip-zones", () => Zones, "Zones", "mdi:home-outline"],
 ];
 // What the card starts each part with, before your own settings.
 const CARD_PARTS = {
@@ -1390,8 +1390,8 @@ class ThermostripCardEditor extends HTMLElement {
       { name: "collapse_when_off", selector: { boolean: {} } },
       { name: "accent", selector: { select: { mode: "dropdown", options: [
         { value: "edge", label: "Coloured edge" }, { value: "tint", label: "Faint tint" }, { value: "none", label: "None" }] } } },
-      ...PARTS.map(([name, , cls, title]) => ({
-        type: "expandable", name, title,
+      ...PARTS.map(([name, , cls, title, icon]) => ({
+        type: "expandable", name, title, icon,
         schema: [{ name: "show", selector: { boolean: {} } }, ...strip(cls().schema(entity, { ...CARD_PARTS[name], ...(c[name] || {}) }))],
       })),
     ];

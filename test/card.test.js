@@ -198,6 +198,7 @@ test("the editor saves only what differs from the defaults", () => {
   ed.hass = t.house.hass();
   const form = ed.querySelector("ha-form"), value = structuredClone(form.data);
   assert(form.schema.some((s) => s.name === "swing"));
+  assert(form.schema.filter((s) => s.type === "expandable").every((s) => /^mdi:/.test(s.icon)));
   value.header.title = "Hi";
   value.preset.show = true;
   value.fan.labels = { Low: "L", High: "" };
