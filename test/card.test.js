@@ -207,3 +207,14 @@ test("the editor saves only what differs from the defaults", () => {
   ed.setConfig(saved);
   assert.equal(form.data.slider.max, 28);
 });
+
+test("labels move under the icons when a row is narrow", () => {
+  const t = make();
+  const at = (name) => Number(/max-width: (\d+)px\) \{\s+button \{ display: grid/.exec(t.part(name).querySelector("style").textContent)?.[1]);
+  assert(at("fan") > 340 && at("fan") < 460);
+  assert(at("zones") < 130);
+  const long = make({ fan: { labels: { Mid: "Medium speed" } } });
+  assert(Number(/max-width: (\d+)px\) \{\s+button \{ display: grid/.exec(long.part("fan").querySelector("style").textContent)[1]) > at("fan"));
+  const bare = make({ fan: { show_labels: false } });
+  assert(!bare.part("fan").querySelector("style").textContent.includes("display: grid"));
+});

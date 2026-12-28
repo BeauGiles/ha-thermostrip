@@ -41,7 +41,7 @@ Each part (`header`, `status`, `slider`, `modes`, `fan`, `preset`, `swing`, `zon
 
 ### Width
 
-The cards adapt to the space they get. At double width the climate card puts modes and fan speeds on one row, and the floor plan puts its 24-hour bars beside the plan. On a phone the floor plan's floors stack.
+The cards adapt to the space they get. At double width the climate card puts modes and fan speeds on one row, and the floor plan puts its 24-hour bars beside the plan. On a phone the floor plan's floors stack. When a card is too narrow for a button's icon and label side by side, the label goes under the icon.
 
 In a sections view a card is only as wide as its section, so set the section's width to 2 columns (edit the section, **Width**) and the card's to full. Home Assistant drops it back to one column on small screens.
 

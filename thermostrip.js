@@ -9,7 +9,7 @@
 //   custom:thermostrip-swing   swing (vane) positions
 //   custom:thermostrip-zones   zone switches as buttons
 // Every option can be set in the visual editor.
-const VERSION = "1.15.0";
+const VERSION = "1.15.1";
 
 const MODE_COLOR = {
   cool: "#2b9af9",
@@ -650,6 +650,23 @@ const ROW_CSS = `${BASE_CSS}
     transition: background 0.25s; }
 `;
 
+// When the buttons get too narrow for icon and label side by side, the label goes underneath,
+// with a fan speed's bars staying beside the fan. The width it takes comes from the longest button.
+// buttons: [label, has speed bars, can show the small A]
+const narrowCss = (buttons, z) => {
+  const need = Math.max(...buttons.map(([label, bars, badge]) =>
+    z.icon + 6 + [...String(label)].length * z.label * 0.56 + (bars ? 18 : 0) + (badge ? 14 : 0) + 8));
+  return `@container (max-width: ${Math.ceil(buttons.length * need + (buttons.length - 1) * 6)}px) {
+    button { display: grid; grid-template-columns: auto auto; place-content: center; align-items: center; gap: 0 3px; }
+    button > ha-icon, button > span:not(.lvl) { grid-column: 1 / -1; justify-self: center; }
+    button > span:not(.lvl) { grid-row: 2; max-width: 100%; box-sizing: border-box; padding: 0 2px; font-size: var(--stack, 12px); line-height: 1.2; }
+    button:has(> .lvl:not(.auto)) > ha-icon { grid-column: 1; justify-self: end; }
+    button > .lvl { grid-column: 2; grid-row: 1; justify-self: start; }
+    button > .lvl.auto { display: none; }
+    button > .pa { position: absolute; top: 3px; right: 5px; line-height: 1; }
+  }`;
+};
+
 class ButtonRowFeature extends FeatureBase {
   // Settings that mean "nothing on" stay grey when chosen.
   _neutral(o) { return o === "off"; }
@@ -702,7 +719,9 @@ class ButtonRowFeature extends FeatureBase {
     const labels = this._config.show_labels !== false;
     const stack = labels && options.length > this._stackAfter;
     if (!changedOnly) {
-      this.shadowRoot.innerHTML = `<style>${ROW_CSS}</style><div class="row" role="group" aria-label="${this._label}"></div>`;
+      const narrow = labels && !stack && options.length
+        ? narrowCss(options.map((o) => [this._text(o), this._meta(o)[3] !== undefined, !!this._badge]), z) : "";
+      this.shadowRoot.innerHTML = `<style>${ROW_CSS}${narrow}</style><div class="row" role="group" aria-label="${this._label}"></div>`;
       const row = this.shadowRoot.querySelector(".row");
       for (const o of options) {
         const icon = this._meta(o)[0], label = this._text(o);
@@ -957,6 +976,7 @@ class Zones extends FeatureBase {
     this.style.height = `${z.row}px`;
     this.style.setProperty("--icon", `${z.icon}px`);
     this.style.setProperty("--label", `${z.label}px`);
+    this.style.setProperty("--stack", `${z.stack}px`);
     const ids = (this._config.zones || []).filter((id) => h.states[id]);
     const waiting = this._waiting;
     const key = JSON.stringify([ids.map((id) => [h.states[id].state, !!waiting[`zone:${id}`], waiting[`zone:${id}`]?.failed]), s.state, this._config]);
@@ -972,16 +992,17 @@ class Zones extends FeatureBase {
       : !on ? "" : this._config.style === "filled"
       ? (s.state !== "off" ? `background:${color}` : "background:rgba(var(--rgb-primary-text-color,255,255,255),0.22)")
       : `color:${color};box-shadow:inset 0 0 0 2px ${color};background:color-mix(in srgb, ${color} 14%, transparent)`;
+    const nameOf = (id) => (this._config.labels || {})[id] || h.states[id].attributes.friendly_name || id;
     const row = `<div class="row ${this._animate ? "anim" : ""}" role="group" aria-label="Zones">${ids.map((id) => {
       const st = h.states[id], on = zoneOn(st);
-      const name = esc((this._config.labels || {})[id] || st.attributes.friendly_name || id);
+      const name = esc(nameOf(id));
       const icon = esc((this._config.icons || {})[id] || st.attributes.icon || (on ? "mdi:home" : "mdi:home-outline"));
       const sent = waiting[`zone:${id}`];
       return `<button data-id="${id}" class="${on ? "on" : ""}${allOff ? " warn" : ""}${sent ? (sent.failed ? " fail" : " wait") : ""}" aria-pressed="${on}" aria-busy="${!!sent && !sent.failed}" title="${allOff ? `${name}: all zones are off` : name}"
         style="--wait:${color};${look(on)}">
         <ha-icon icon="${icon}"></ha-icon>${labels ? `<span>${name}</span>` : ""}</button>`;
     }).join("")}</div>`;
-    this.shadowRoot.innerHTML = `<style>${ROW_CSS}
+    this.shadowRoot.innerHTML = `<style>${ROW_CSS}${labels && ids.length ? narrowCss(ids.map((id) => [nameOf(id)]), z) : ""}
       .anim button.warn { animation: breathe 1.8s ease-in-out infinite; }</style>${ids.length ? row : ""}`;
     for (const b of this.shadowRoot.querySelectorAll("button"))
       b.addEventListener("click", () => this._toggle(b.dataset.id));
